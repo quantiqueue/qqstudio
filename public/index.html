@@ -1210,6 +1210,7 @@ function systemPrompt(specs = activeTools(), pinned = [], deferred = deferredGro
     if (specs.some((t) => t.approval) && chat.mode !== "auto" && !contOn()) lines.push("Some actions ask the user for approval automatically, so just call the tool.");
     lines.push("If a tool returns an error, read it and try a corrected call.");
   } else lines.push("You have no tools available; answer from your own knowledge.");
+  lines.push("When you make something that can be checked (code you can run, a project with tests), check it before saying it's done.");
   lines.push("After you have what you need, answer concisely.");
   const w = curWs();
   if (w) {

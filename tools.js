@@ -57,6 +57,19 @@ function clip(s) {
   return s.length > MAX_OUT ? s.slice(0, MAX_OUT) + `\n...[truncated, ${s.length - MAX_OUT} more chars]` : s;
 }
 
+// A command's output for the model: stdout and stderr each keep their start and end when long (a failed build or test
+// run puts its error at the end), within MAX_OUT in all. stderr gets room first, since errors usually go there.
+function cutMiddle(s, max) {
+  if (s.length <= max) return s;
+  const head = Math.floor(max * 0.3), tail = max - head;
+  return s.slice(0, head) + `\n...[${s.length - max} chars cut from the middle]...\n` + s.slice(-tail);
+}
+function cmdReport(code, stdout, stderr) {
+  const out = stdout || "", err = stderr || "";
+  const errMax = Math.max(6000, MAX_OUT - Math.min(out.length, 14000)), outMax = MAX_OUT - Math.min(err.length, errMax);
+  return `exit code: ${code}\n--- stdout ---\n${cutMiddle(out, outMax) || "(none)"}\n--- stderr ---\n${cutMiddle(err, errMax) || "(none)"}`;
+}
+
 function fmtSize(n) {
   if (n < 1024) return n + " B";
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
@@ -252,13 +265,14 @@ const impl = {
   fetch_url: (a) => web.fetch_url(a),
   download_file: (a) => web.download_file(a, resolvePath),
 
-  run_command({ command, cwd }) {
+  run_command({ command, cwd, timeout = 60 }) {
     if (!command) throw new Error("command is required");
     const dir = cwd ? resolvePath(cwd) : baseDir();
-    const report = (code, stdout, stderr) => clip(`exit code: ${code}\n--- stdout ---\n${stdout || "(none)"}\n--- stderr ---\n${stderr || "(none)"}`);
+    const secs = Math.min(Math.max(Number(timeout) || 60, 1), 600), ms = secs * 1000;
+    const report = cmdReport;
     if (process.platform === "win32") return new Promise((resolve) => {
-      exec(command, { cwd: dir, timeout: 60000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
-        resolve(report(err ? (err.killed ? "killed (timeout 60s)" : err.code) : 0, stdout, stderr)));
+      exec(command, { cwd: dir, timeout: ms, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
+        resolve(report(err ? (err.killed ? `killed (timeout ${secs}s)` : err.code) : 0, stdout, stderr)));
     });
     // Linux/macOS: the shell runs in its own process group, so the timeout stops what it started too.
     return new Promise((resolve) => {
@@ -266,9 +280,9 @@ const impl = {
       let out = "", err = "", timedOut = false;
       const add = (which) => (d) => { if (out.length + err.length < 10 * 1024 * 1024) { if (which) err += d; else out += d; } };
       child.stdout.on("data", add(0)); child.stderr.on("data", add(1));
-      const timer = setTimeout(() => { timedOut = true; procTree.killTree(child.pid); }, 60000);
+      const timer = setTimeout(() => { timedOut = true; procTree.killTree(child.pid); }, ms);
       child.on("error", (e) => { clearTimeout(timer); resolve(report(e.code || 1, out, err || e.message)); });
-      child.on("close", (code, sig) => { clearTimeout(timer); resolve(report(timedOut ? "killed (timeout 60s)" : code ?? sig, out, err)); });
+      child.on("close", (code, sig) => { clearTimeout(timer); resolve(report(timedOut ? `killed (timeout ${secs}s)` : code ?? sig, out, err)); });
     });
   },
 
@@ -297,7 +311,7 @@ const impl = {
           (err, stdout, stderr) => resolve({ err, stdout, stderr })));
         if (r.err && r.err.code === "ENOENT") continue; // interpreter not installed under this name: try the next
         const codeOut = r.err ? (r.err.killed ? `killed (timeout ${ms / 1000}s)` : r.err.code) : 0;
-        return clip(`exit code: ${codeOut}\n--- stdout ---\n${r.stdout || "(none)"}\n--- stderr ---\n${r.stderr || "(none)"}`);
+        return cmdReport(codeOut, r.stdout, r.stderr);
       }
       return `ERROR: no ${lang} interpreter found on this computer.`;
     } finally { fs.unlink(file).catch(() => {}); }
@@ -440,7 +454,7 @@ const schemas = [
         multiple: { type: "boolean", description: "true if the user may pick several options" } }, required: ["question", "options"] } } },
       required: ["questions"] } },
   { name: "run_script", approval: true,
-    description: "Run a script given as text, saved to a temp file and run with its interpreter (no shell quoting to worry about). Use it for anything that needs code: calculations, data, images, file conversions. Returns the exit code, stdout and stderr. The user must approve.",
+    description: "Run a script given as text, saved to a temp file and run with its interpreter (no shell quoting to worry about). Use it for anything that needs code: calculations, data, images, file conversions. Returns the exit code, stdout and stderr (long output keeps its start and end). Each call starts fresh: nothing (folder changes, variables) carries over to the next. The user must approve.",
     parameters: { type: "object", properties: {
       language: { type: "string", enum: process.platform === "win32" ? ["python", "powershell", "node", "cmd"] : ["python", ...(procTree.onPath("pwsh") ? ["powershell"] : []), "node", "bash"], description: "Default python" },
       code: { type: "string", description: "The whole script" },
@@ -461,10 +475,11 @@ const schemas = [
     description: "Stop a background command (and anything it started).",
     parameters: { type: "object", properties: { id: { type: "string", description: "The id run_background returned" } }, required: ["id"] } },
   { name: "run_command", approval: true,
-    description: "Run a shell command (cmd.exe on Windows) and return its output. 60s timeout. The user must approve.",
+    description: "Run a shell command (cmd.exe on Windows) and return its exit code and output (long output keeps its start and end). Each call starts fresh in the working folder: a cd or a variable set in one call doesn't carry over, so chain commands in one call or pass cwd. For jobs longer than the timeout, use run_background. The user must approve.",
     parameters: { type: "object", properties: {
       command: { type: "string", description: "The command line to run" },
-      cwd: { type: "string", description: "Working folder (optional)" } }, required: ["command"] } },
+      cwd: { type: "string", description: "Working folder (optional)" },
+      timeout: { type: "integer", description: "Seconds before it is stopped (default 60, max 600)" } }, required: ["command"] } },
 ];
 
 // Returns { text, images? }. Tools may return a string or { text, images }.

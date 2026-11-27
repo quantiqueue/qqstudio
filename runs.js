@@ -1524,7 +1524,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
       if (cleared.todo) emit(run, { type: "todo", items: [] });
       await save(run, null, { ...cleared, ...(run.clients.size ? {} : { unread: true }) }); // nobody watching: mark it for the sidebar
       runs.delete(run.id);
-      emit(run, { type: "done", ...stat });
+      emit(run, { type: "done", ...stat, end: run.endReason || null, complete: run.completed || null }); // why it ended (a client that connected late missed the halted/failed event)
       for (const c of run.clients) c.end();
       console.log(`[run] ${run.id} finished${run.stopped ? " (stopped)" : ""}`);
       if (run.messages.length > run.startLen) afterReply(run);

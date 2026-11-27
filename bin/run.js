@@ -113,6 +113,7 @@ function systemPrompt(names, dir) {
   if (on.has("run_command")) lines.push(`You can run ${win ? "cmd.exe" : "shell"} commands with run_command; use it when no specific tool fits.`);
   lines.push("Only use the tools listed to you. Never say you cannot do something a tool can do.");
   lines.push("If a tool returns an error, read it and try a corrected call.");
+  lines.push("When you make something that can be checked (code you can run, a project with tests), check it before saying it's done.");
   lines.push("After you have what you need, answer concisely.");
   return lines.join(" ");
 }
@@ -215,7 +216,7 @@ module.exports = async function run(argv) {
   } catch (e) { say("qqstudio run: " + e.message); return finish(1); }
 
   // Follow the run's events until it ends.
-  let summary = null, halted = null, failed = null, lastText = "";
+  let summary = null, halted = null, failed = null, lastText = "", sawDone = false;
   const res = await fetch(`${U}/runs/${chatId}/events`);
   if (res.status === 200) {
     const reader = res.body.getReader(), dec = new TextDecoder();
@@ -246,6 +247,9 @@ module.exports = async function run(argv) {
         else if (ev.type === "notice") out({ type: "notice", text: ev.text });
         else if (ev.type === "loopwarn" && ev.on) out({ type: "loop_warning" });
         else if (ev.type === "done") {
+          sawDone = true;
+          if (!summary && ev.complete) summary = ev.complete; // events sent before this client connected
+          if (!failed && !halted && ev.end) { if (/^an error/.test(ev.end)) failed = ev.end.replace(/^an error: /, ""); else halted = ev.end; }
           const reason = summary ? "complete" : failed ? "error" : stopping ? "stopped" : halted ? (/limit/.test(halted) ? "limit" : /without task_complete/.test(halted) ? "no_complete" : "stopped") : "no_complete";
           exitCode = { complete: 0, error: 1, stopped: 2, limit: 2, no_complete: 3 }[reason];
           out({ type: "done", reason, summary: summary || lastText, tokens: ev.tokens, ms: ev.ms });
@@ -253,6 +257,17 @@ module.exports = async function run(argv) {
         }
       }
     }
+  }
+  if (!sawDone) { // the run ended before this client connected: read the outcome from the saved session
+    try {
+      const c = await api("/chats/" + chatId), msgs = c.messages || [];
+      const done = [...msgs].reverse().find((m) => m._complete), lastA = [...msgs].reverse().find((m) => m.role === "assistant");
+      const stop = lastA && lastA._stop;
+      exitCode = done ? 0 : stop ? (/limit/.test(stop) ? 2 : /without task_complete/.test(stop) ? 3 : 2) : msgs.some((m) => m.role === "assistant") ? 3 : 1;
+      out({ type: "done", reason: ["complete", "error", "stopped", "no_complete"][[0, 1, 2, 3].indexOf(exitCode)], summary: done ? done._complete : (lastA && lastA.content) || "" });
+      if (!o.json && done && !stdoutGone) process.stdout.write(String(done._complete).trim() + "\n");
+      if (exitCode === 1) say("qqstudio run: the run ended with an error before it produced a reply (see qqstudio.log with --logs)");
+    } catch (e) { say("qqstudio run: " + e.message); exitCode = 1; }
   }
   await finish(exitCode);
 };
