@@ -247,7 +247,7 @@ function add({ name, exe, backend = "", build = "" }) {
 function cleanUrl(url) {
   const u = String(url || "").trim().replace(/\/+$/, "");
   if (!/^https?:\/\/[^\s/]+/i.test(u)) throw Object.assign(new Error("The URL must start with http:// or https://, e.g. https://router.example.com/v1"), { status: 400 });
-  return u;
+  return u.replace(/^https?:/i, (m) => m.toLowerCase()); // "Http://…" (a phone keyboard's capital) shows as typed otherwise
 }
 function connect({ name, url }) {
   const u = cleanUrl(url);

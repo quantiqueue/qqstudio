@@ -301,7 +301,9 @@
   .eng button.armed { background:#3a1a1d; border-color:#6b2a30; color:#f0a3aa; }
   .eng button.logsel { color:var(--muted); } .eng button.logsel.on { color:var(--text); border-color:var(--accent); }
   .eng-opts { display:flex; gap:18px; margin:0 0 22px 2px; font-size:13px; color:var(--muted); }
-  .eng-h { font-size:14px; margin:6px 0 10px; }
+  .eng-h { font-size:14px; margin:22px 0 2px; }
+  .eng-sub { color:var(--muted); font-size:12px; margin:0 0 10px; }
+  .eng-list:empty, .eng-list[hidden] { display:none; }
   #engJobs .job { border:1px solid var(--line); border-radius:8px; margin-top:10px; }
   .tlevels { border-collapse:collapse; margin-bottom:12px; font-size:14px; }
   .tlevels th { text-align:left; font-weight:500; color:var(--muted); font-size:12px; padding:0 14px 6px 0; }
@@ -369,13 +371,14 @@
 <main>
   <section data-tab="engine">
     <h2>Engines</h2>
-    <div class="lead">What loadouts run on: llama.cpp builds, which run any GGUF model, and Strata, a faster engine for a few models (Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini, including its .strata builds), plus connected engines: endpoints elsewhere that qqstudio sends requests to. There's nothing to start here: a loadout loads when a session uses it (or with Load on the Loadouts tab).</div>
-    <div id="engList"><div class="srv muted">checking…</div></div>
+    <div class="lead">What loadouts run on. There's nothing to start here: a loadout loads when a session uses it (or with Load on the Loadouts tab).</div>
 
-    <h3 class="eng-h">Add an engine</h3>
+    <h3 class="eng-h">Install an engine</h3>
+    <div class="eng-sub">qqstudio downloads, runs and updates it: llama.cpp builds run any GGUF model; Strata is a faster engine for a few models (Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Inkling 2 Mini, including its .strata builds).</div>
+    <div id="engList" class="eng-list"><div class="srv muted">checking…</div></div>
     <div class="srv">
       <div class="row2">
-        <span>Download from llama.cpp releases</span>
+        <span>Download llama.cpp</span>
         <select id="engBackend" hidden><option>loading…</option></select>
         <div class="pick-wrap">
           <button type="button" id="engBackendBtn" class="pick-btn" aria-haspopup="listbox" aria-expanded="false" disabled><span class="lbl">loading…</span></button>
@@ -393,21 +396,35 @@
         <button id="strataDl" class="load" disabled>Download</button>
       </div>
       <div id="engJobs"></div>
-      <div class="row2" style="margin-top:12px; border-top:1px solid var(--line); padding-top:12px">
-        <span>Or use an executable</span>
+      <div class="err-text" id="engErr" style="display:none"></div>
+    </div>
+
+    <h3 class="eng-h">Add your own engine</h3>
+    <div class="eng-sub">A llama-server you already have. qqstudio runs it but doesn't update it, and removing it leaves the file.</div>
+    <div id="engListOwn" class="eng-list" hidden></div>
+    <div class="srv">
+      <div class="row2">
+        <span>Executable</span>
         <input type="text" id="engExe" spellcheck="false" placeholder="C:\path\to\llama-server.exe" style="flex:1">
         <input type="text" id="engName" spellcheck="false" placeholder="Name" style="max-width:150px">
         <button id="engAdd">Add</button>
       </div>
-      <div class="row2" style="margin-top:12px; border-top:1px solid var(--line); padding-top:12px">
-        <span style="white-space:nowrap">Or connect an engine</span>
+      <div class="err-text" id="engErrOwn" style="display:none"></div>
+    </div>
+
+    <h3 class="eng-h">Connect an engine</h3>
+    <div class="eng-sub">An OpenAI-compatible endpoint elsewhere (a hosted model, a router, LM Studio, Ollama, a llama-server on another computer). qqstudio only sends requests to it: nothing to load or update. Hosted models are billed per token.</div>
+    <div id="engListConn" class="eng-list" hidden></div>
+    <div class="srv">
+      <div class="row2">
+        <span>Endpoint</span>
         <input type="text" id="cnUrl" spellcheck="false" placeholder="https://router.example.com/v1" style="flex:1; min-width:140px">
         <input type="text" id="cnName" spellcheck="false" placeholder="Name" style="max-width:150px">
         <input type="password" id="cnKey" spellcheck="false" autocomplete="off" placeholder="API key (optional)" style="max-width:160px">
         <button id="cnAdd">Connect</button>
       </div>
-      <div class="muted" style="font-size:12px; margin-top:4px">An OpenAI-compatible endpoint that qqstudio talks to but doesn't run: a hosted model, a router, LM Studio, Ollama, a llama-server on another computer. The key stays on this computer and isn't shown again. Hosted models are billed per token.</div>
-      <div class="err-text" id="engErr" style="display:none"></div>
+      <div class="muted" style="font-size:12px; margin-top:4px">The key stays on this computer and isn't shown again.</div>
+      <div class="err-text" id="engErrConn" style="display:none"></div>
     </div>
 
 </section>
@@ -1405,10 +1422,12 @@ async function srvRefresh() {
   const engSig = engData.engines.map((e) => e.id + "\u0000" + e.name).join("\u0001");
   if (loMeta && engSig !== srvRefresh.engSig && engSig !== loMeta.engines.map((e) => e.id + "\u0000" + e.name).join("\u0001")) loLoad();
   srvRefresh.engSig = engSig;
-  const list = $("engList"); list.innerHTML = "";
+  const lists = { inst: $("engList"), own: $("engListOwn"), conn: $("engListConn") }; // the three groups' cards
+  for (const l of Object.values(lists)) l.innerHTML = "";
+  const local = engData.engines.filter((e) => e.type !== "openai").length; // the last engine that runs models here can't go
   for (const e of engData.engines) {
-    if (e.type === "openai") { remoteCard(list, e); continue; }
-    const card = list.appendChild(el("div", "srv eng"));
+    if (e.type === "openai") { remoteCard(lists.conn, e); continue; }
+    const card = (e.downloaded ? lists.inst : lists.own).appendChild(el("div", "srv eng"));
     const r1 = card.appendChild(el("div", "row2"));
     r1.appendChild(el("span", "nm", e.name));
     if (e.inUse) { const lo = loList.find((l) => l.id === run.loadout); r1.appendChild(el("span", "tag-active", "in use")).title = `Running ${lo ? lo.name : run.loadout}`; }
@@ -1422,7 +1441,7 @@ async function srvRefresh() {
     const updating = updJob && !["done", "error", "cancelled"].includes(updJob.state);
     // Updates (Strata and downloaded llama.cpp builds) start from "Update now" on the card's update line
     let del = null;
-    if (engData.engines.length > 1 && !updating) { // two clicks: "Delete" → "Delete engine and its files?" (4 s to confirm)
+    if (local > 1 && !updating) { // two clicks: "Delete" → "Delete engine and its files?" (4 s to confirm)
       const armed = engArmed === e.id;
       del = el("button", "eng-rm" + (armed ? " armed" : ""), armed ? (e.downloaded ? "Delete engine and its files?" : "Remove engine?") : e.downloaded ? "Delete" : "Remove");
       del.type = "button";
@@ -1430,7 +1449,7 @@ async function srvRefresh() {
         if (engArmed !== e.id) { engArmed = e.id; srvRefresh(); setTimeout(() => { if (engArmed === e.id) { engArmed = null; srvRefresh(); } }, 4000); return; }
         engArmed = null;
         const r = await fetch("/api/engines/" + encodeURIComponent(e.id), { method: "DELETE" });
-        if (!r.ok) engError((await r.json().catch(() => ({}))).error || r.statusText);
+        if (!r.ok) engError((await r.json().catch(() => ({}))).error || r.statusText, e.downloaded ? "inst" : "own");
         srvRefresh(); loLoad();
       };
       del.title = (e.downloaded ? "Remove this engine and delete its files" + (strata ? " (Strata's Terminal, engine and state)" : " (the downloaded build)") : "Remove this engine from qqstudio; the executable is left where it is") + (n ? `. Its ${n} loadout${n === 1 ? "" : "s"} will need another engine.` : "");
@@ -1443,6 +1462,7 @@ async function srvRefresh() {
       else { const foot = card.appendChild(el("div", "eng-foot")); foot.appendChild(last); foot.appendChild(del); }
     }
   }
+  for (const l of Object.values(lists)) l.hidden = !l.childElementCount;
   renderStrataRow(); // installed: the row stays, greyed, and updates live on its card
   $("engAuto").checked = engData.autostart;
   const jb = $("engJobs"); jb.innerHTML = "";
@@ -1478,7 +1498,7 @@ function remoteCard(list, e) {
   const r1 = card.appendChild(el("div", "row2"));
   r1.appendChild(el("span", "nm", e.name));
   const n = loList.filter((l) => l.engine === e.id).length;
-  r1.appendChild(el("span", "muted", `Connected engine · ${n} loadout${n === 1 ? "" : "s"}`));
+  r1.appendChild(el("span", "muted", `${n} loadout${n === 1 ? "" : "s"}`));
   r1.appendChild(el("span", "spacer"));
   const stt = r1.appendChild(el("span", "rm-state " + (r.connected ? "ok" : r.connected === false ? "bad" : "muted"),
     r.connected ? `Connected · ${r.modelCount} model${r.modelCount === 1 ? "" : "s"}` : r.connected === false ? "Unreachable" : "checking…"));
@@ -1501,7 +1521,7 @@ function remoteCard(list, e) {
       const body = { url: u.value.trim() };
       if (k.value.trim()) body.key = k.value.trim(); else if (clear?.querySelector("input").checked) body.key = "";
       const res = await fetch("/api/engines/" + encodeURIComponent(e.id), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (!res.ok) { engError((await res.json().catch(() => ({}))).error || res.statusText); sv.disabled = false; return; }
+      if (!res.ok) { engError((await res.json().catch(() => ({}))).error || res.statusText, "conn"); sv.disabled = false; return; }
       rmEditing = null; rmDraft = {}; srvRefresh();
     };
     return;
@@ -1517,20 +1537,20 @@ function remoteCard(list, e) {
     if (!armed) { rmArmed = e.id; srvRefresh(); setTimeout(() => { if (rmArmed === e.id) { rmArmed = null; srvRefresh(); } }, 4000); return; }
     rmArmed = null;
     const res = await fetch("/api/engines/" + encodeURIComponent(e.id), { method: "DELETE" });
-    if (!res.ok) engError((await res.json().catch(() => ({}))).error || res.statusText);
+    if (!res.ok) engError((await res.json().catch(() => ({}))).error || res.statusText, "conn");
     srvRefresh(); loLoad();
   };
 }
 $("cnAdd").onclick = async () => {
   const url = $("cnUrl").value.trim();
-  if (!url) return engError("Enter the endpoint's URL, e.g. https://router.example.com/v1");
+  if (!url) return engError("Enter the endpoint's URL, e.g. https://router.example.com/v1", "conn");
   $("cnAdd").disabled = true;
   const r = await engPost("/api/engines/connect", { url, name: $("cnName").value.trim(), key: $("cnKey").value });
   $("cnAdd").disabled = false;
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) return engError(j.error || r.statusText);
+  if (!r.ok) return engError(j.error || r.statusText, "conn");
   $("cnUrl").value = ""; $("cnName").value = ""; $("cnKey").value = "";
-  engError(j.engine?.remote?.connected === false ? `Saved ${j.engine.name}, but it doesn't answer yet: ${j.engine.remote.error}` : "");
+  engError(j.engine?.remote?.connected === false ? `Saved ${j.engine.name}, but it doesn't answer yet: ${j.engine.remote.error}` : "", "conn");
   await srvRefresh(); loLoad();
 };
 // Strata's update line under its card: progress while updating, else what the last check found.
@@ -1625,7 +1645,10 @@ async function engCheck(id) {
   } catch (err) { engChecking.set(id, err.message); setTimeout(() => { if (engChecking.get(id) === err.message) { engChecking.delete(id); srvRefresh(); } }, 15000); }
   srvRefresh();
 }
-function engError(msg) { const x = $("engErr"); x.textContent = msg || ""; x.style.display = msg ? "" : "none"; }
+// Each group's add box has its own error line: where = "inst" (Install an engine), "own" (Add your own engine) or "conn" (Connect an engine)
+function engError(msg, where = "inst") {
+  for (const [w, id] of [["inst", "engErr"], ["own", "engErrOwn"], ["conn", "engErrConn"]]) { const x = $(id); const on = w === where && msg; x.textContent = on ? msg : ""; x.style.display = on ? "" : "none"; }
+}
 async function engReleases() {
   try {
     const r = await fetch("/api/engines/releases"); const j = await r.json();
@@ -1741,9 +1764,9 @@ $("engDl").onclick = async () => {
 };
 $("engAdd").onclick = async () => {
   const exe = $("engExe").value.trim();
-  if (!exe) return engError("Enter the full path to llama-server (or llama)");
+  if (!exe) return engError("Enter the full path to llama-server (or llama)", "own");
   const r = await engPost("/api/engines", { exe, name: $("engName").value.trim() });
-  if (!r.ok) return engError((await r.json().catch(() => ({}))).error || r.statusText);
+  if (!r.ok) return engError((await r.json().catch(() => ({}))).error || r.statusText, "own");
   engError(""); $("engExe").value = ""; $("engName").value = "";
   srvRefresh();
 };
