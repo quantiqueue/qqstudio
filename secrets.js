@@ -46,6 +46,10 @@ function mask(sid, text) {
   const shielded = [];
   let out = text.replace(/\[secret:[a-z0-9-]+-\d+\]/g, (ph) => `\u0000${shielded.push(ph) - 1}\u0000`);
   const shield = (ph) => `\u0000${shielded.push(ph) - 1}\u0000`;
+  for (const k of known()) { // the connected engines' API keys, whatever they look like
+    if (typeof k !== "string" || k.length < 8 || !out.includes(k)) continue;
+    out = out.split(k).join(shield(placeholderFor(v, "endpoint-key", k))); count++;
+  }
   for (const [kind, rx, group] of PATTERNS) {
     rx.lastIndex = 0;
     out = out.replace(rx, (...m) => {
@@ -78,4 +82,8 @@ function unmask(sid, value) {
 }
 const forget = (sid) => vaults.delete(sid);
 
-module.exports = { mask, unmask, forget, PATTERNS };
+// Values always masked, wherever they appear: set by the server to the connected engines' API keys.
+let known = () => [];
+const setKnown = (fn) => { known = () => { try { return fn() || []; } catch { return []; } }; };
+
+module.exports = { mask, unmask, forget, setKnown, PATTERNS };

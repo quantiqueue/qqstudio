@@ -454,7 +454,7 @@
   .lm-row { display:flex; align-items:flex-start; gap:9px; width:100%; padding:7px 14px; border:none; border-radius:0; background:none; color:var(--text); text-align:left; font-size:13px; }
   .lm-row:hover, .lm-row:focus-visible { background:#1b1f27; outline:none; } .lm-row.on { background:#1f2a3d; }
   .lm-row .d { width:7px; height:7px; border-radius:50%; flex:none; margin-top:5px; background:transparent; }
-  .lm-row .d.loaded { background:#4fc98a; } .lm-row .d.loading { background:#e3b04b; }
+  .lm-row .d.loaded, .lm-row .d.connected { background:#4fc98a; } .lm-row .d.loading { background:#e3b04b; } .lm-row .d.unreachable { background:#e5534b; }
   .lm-row .t { flex:1; min-width:0; overflow-wrap:anywhere; }
   .lm-row.on .nm::after { content:" ✓"; color:var(--accent); }
   .lm-row small { display:block; color:var(--muted); margin-top:2px; line-height:1.35; }
@@ -957,7 +957,7 @@ async function loadModels() {
     for (const m of j.models) {
       modelVision[m.id] = !!m.vision; modelMeta[m.id] = m;
       const name = m.name || m.id;
-      const o = modelSel.appendChild(el("option", null, name + (m.status === "loaded" ? "  · loaded" : m.status === "loading" ? "  · loading" : "")));
+      const o = modelSel.appendChild(el("option", null, name + (m.status === "loaded" ? "  · loaded" : m.status === "loading" ? "  · loading" : m.status === "connected" ? "  · connected" : m.status === "unreachable" ? "  · unreachable" : "")));
       o.title = [m.engineName && `Engine: ${m.engineName}`, m.vision && "Can see images", m.id !== name && `id: ${m.id}`].filter(Boolean).join("\n");
       o.value = m.id;
     }
@@ -990,7 +990,7 @@ function renderModelMenu() {
   if (!opts.length) { const e = menu.appendChild(el("div", "pm-empty")); e.innerHTML = 'No loadouts yet. <a href="/settings#loadouts">Create one in Settings</a>'; return; }
   const named = {}; for (const o of opts) { const m = modelMeta[o.value]; if (m) named[m.name || m.id] = (named[m.name || m.id] || 0) + 1; }
   for (const o of opts) {
-    const m = modelMeta[o.value], on = o.value === modelSel.value, st = m?.status === "loaded" || m?.status === "loading" ? m.status : "";
+    const m = modelMeta[o.value], on = o.value === modelSel.value, st = ["loaded", "loading", "connected", "unreachable"].includes(m?.status) ? m.status : "";
     const r = menu.appendChild(el("button", "lm-row" + (on ? " on" : "")));
     r.type = "button"; r.setAttribute("role", "option"); r.setAttribute("aria-selected", String(on)); r.title = o.title || "";
     r.appendChild(el("span", "d " + st));

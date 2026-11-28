@@ -77,7 +77,7 @@ const COMPLETE_SPEC = { type: "function", function: { name: "task_complete",
   parameters: { type: "object", properties: { summary: { type: "string", description: "What you did and the result, in a few sentences" } }, required: ["summary"] } } };
 const REPEAT_NOTE = "\n\n[Note from qqstudio, not the user: this is the same call with the same result 3 steps in a row. If you're waiting for a background command, use check_background with wait; otherwise try something different.]";
 
-module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, continuousWs = () => null, remoteOf = () => null, externalEngine = () => false, workspaceSessions = async () => [] }) {
+module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, continuousWs = () => null, remoteOf = () => null, extrasOff = () => false, externalEngine = () => false, workspaceSessions = async () => [] }) {
   const runs = new Map(); // chatId -> run
 
   // ---------- prompt cache ----------
@@ -471,7 +471,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     memJobs.set(run.id, ctl);
     (async () => {
       try {
-        let wantTitle = false; try { wantTitle = needsTitle(await readChat(run.id)); } catch {}
+        let wantTitle = false; try { wantTitle = !extrasOff(run.model) && needsTitle(await readChat(run.id)); } catch {}
         if (!run.memWs) { if (wantTitle) await titlePass(run, ctl.signal); return; }
         await memoryPass(run, ctl.signal, wantTitle); if (!ctl.signal.aborted) await memoryTidy(run, ctl.signal);
       }
@@ -1617,7 +1617,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     }
     // Workspace memory: the session's snapshot (taken now if it has none) and the memory tool. Sub-agents get the
     // snapshot through their instructions (built from the main session's) and no tool: they don't write to memory.
-    const memWs = opts.parentRun ? null : memoryWs(id);
+    const memWs = opts.parentRun || extrasOff(body.model) ? null : memoryWs(id);
     const memSnap = memWs ? (typeof chat.memory === "string" ? chat.memory : memory.text(memWs)) : null;
     if (memWs) tools.push(memory.SPEC(memCap()), READ_SESSION_SPEC);
     if (cw && !opts.parentRun) tools.push(COMPLETE_SPEC);

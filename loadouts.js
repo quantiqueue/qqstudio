@@ -144,6 +144,7 @@ function strataLocal(m) {
 }
 const strataModels = () => localModels().filter(strataLocal);
 const isStrata = (engineId) => llama.byId(engineId)?.type === "strata";
+const isRemote = (engineId) => llama.byId(engineId)?.type === "openai"; // a connected engine: nothing to load, a model name it serves
 
 const SAMPLING = [
   { key: "temperature", help: "Randomness. Lower is more focused and repeatable; higher is more varied.", label: "Temperature", hint: "e.g. 0.7", flag: "temp" },
@@ -307,6 +308,18 @@ function clean(input, prev = {}) {
   }
   if (!l.name) throw Object.assign(new Error("The loadout needs a name"), { status: 400 });
   if (!llama.byId(l.engine)) throw Object.assign(new Error("Pick an engine"), { status: 400 });
+  if (isRemote(l.engine)) { // a connected engine: the model name it serves, a context size (for compaction), vision, sampling
+    if (typeof input.remoteModel === "string") l.remoteModel = input.remoteModel.trim().slice(0, 200);
+    if ("context" in input) {
+      const c = String(input.context ?? "").trim();
+      if (c && !(/^\d+$/.test(c) && Number(c) >= 1024)) throw Object.assign(new Error("Context size must be a number of tokens (at least 1024), or blank"), { status: 400 });
+      if (c) l.context = Number(c); else delete l.context;
+    }
+    if (typeof input.extras === "boolean") { if (input.extras) delete l.extras; else l.extras = false; }
+    if (!l.remoteModel) throw Object.assign(new Error("Pick or type the model name the endpoint serves"), { status: 400 });
+    delete l.model; delete l.modelPath; delete l.hfRepo; l.load = {}; l.other = "";
+    return l;
+  }
   if (isStrata(l.engine)) { // Strata runs files from the models folder that it supports
     if (!strataModels().some((m) => m.name === l.model)) throw Object.assign(new Error("Strata runs the model files its catalog lists (they're tagged Strata on the Models tab); pick one of those"), { status: 400 });
     delete l.modelPath; delete l.hfRepo;
@@ -329,10 +342,10 @@ function create(input) {
   // a model Strata runs (the same check as its Strata tag and the Strata model picker; a .strata file runs only there) starts on Strata
   const engine = input.engine || (m && (m.strata || strataLocal(m)) && strataEngine()?.id) || llama.defaultEngine()?.id || "";
   // Blank would mean the model's full context for llama.cpp (or as little as --fit-ctx when it doesn't fit); Strata fits the context to the PC itself, so it starts blank.
-  const defaults = isStrata(engine) ? {} : { "ctx-size": String(max ? Math.min(max, DEFAULT_CTX) : DEFAULT_CTX) };
-  const l = clean({ name: input.name || m?.base || input.model, engine, vision: m ? !!m.mmproj : false, sampling: {}, other: "", ...input,
+  const defaults = isStrata(engine) || isRemote(engine) ? {} : { "ctx-size": String(max ? Math.min(max, DEFAULT_CTX) : DEFAULT_CTX) };
+  const l = clean({ name: input.name || m?.base || input.model || input.remoteModel, engine, vision: m ? !!m.mmproj : false, sampling: {}, other: "", ...input,
     load: input.load && Object.keys(input.load).length ? input.load : defaults });
-  l.id = newId(input.name || m?.base || input.model);
+  l.id = newId(input.name || m?.base || input.model || input.remoteModel);
   list().push(l);
   save();
   return l;
@@ -356,6 +369,7 @@ function removeForModel(name) { const n = list().length; data.loadouts = list().
 // Load settings use llama.cpp's long flag names, so each becomes --<key> <value> (or just --<key> when on).
 // Returns null when the model can't be found.
 function argsFor(l, models = localModels()) {
+  if (isRemote(l.engine)) return null; // nothing to launch
   if (isStrata(l.engine)) return strataArgs(l, models);
   const m = models.find((x) => x.name === l.model);
   const file = m ? m.model : l.modelPath;
@@ -481,6 +495,7 @@ function supportedNow(e) {
   });
 }
 async function fieldSupport(e) {
+  if (e.type === "openai") return null; // no launch settings
   const flags = await Promise.race([supported(e), new Promise((r) => setTimeout(() => r(undefined), 3000))]);
   if (flags === undefined) return null; // still running: show all fields this time
   if (!flags) return null;
@@ -503,4 +518,4 @@ function visionOf(id) {
   return !!(l.vision && m && m.mmproj);
 }
 
-module.exports = { FIELDS, STRATA_FIELDS, strataModels, strataRepo, strataOwners, strataFiles, isStrata, SAMPLING, DEFAULT_CTX, trainedContext, list, get, create, update, remove, removeForModel, argsFor, spec, commandLine, cachedModels, fieldSupport, samplingFor, visionOf, localModels, load };
+module.exports = { FIELDS, STRATA_FIELDS, strataModels, strataRepo, strataOwners, strataFiles, isStrata, isRemote, SAMPLING, DEFAULT_CTX, trainedContext, list, get, create, update, remove, removeForModel, argsFor, spec, commandLine, cachedModels, fieldSupport, samplingFor, visionOf, localModels, load };
