@@ -98,7 +98,7 @@ function visionMap() {
 const visionOf = (model) => { if (remoteOf(model)) return !!loadouts.get(model)?.vision; const v = loadouts.visionOf(model); return v === null ? !!visionMap().get(model) : v; };
 // Engines qqstudio talks to but doesn't run: type "openai", an OpenAI-compatible endpoint (a hosted model, a router, a
 // server elsewhere): {id, type: "openai", url}. The API key lives in keys.json (keys.js: never sent to a page), or in the
-// environment variable an engine's keyEnv names. Their loadouts carry {remoteModel, context?, vision?, extras?}. Nothing
+// environment variable an engine's keyEnv names. Their loadouts carry {remoteModel, context?, vision?}. Nothing
 // is loaded or ejected for them.
 function remoteOf(model) {
   const lo = loadouts.get(model), e = lo && llama.byId(lo.engine);
@@ -536,11 +536,11 @@ function updateChat(file, fn) {
 }
 // A tool may have written into a workspace (or anywhere): file lists are read again (watchers catch it on Windows and macOS).
 const runToolSeen = async (...a) => { try { return await runTool(...a); } finally { ws.invalidateFiles(); } };
-const runs = createRuns({ llama, runTool: runToolSeen, toolList, isEnabled, chatFile, updateChat, statusOf, modelState, visionOf, loadImage, keepImages, imagePathsIn, uploadPath, getConfig, nCtx, nSlots, samplingFor: loadouts.samplingFor, templateEffortOnly, templateInfo, oneAtATime: (model) => loadouts.isStrata(loadouts.get(model)?.engine), engineModel: (model) => { const rm = remoteOf(model); if (rm) return rm.model; return loadouts.isStrata(loadouts.get(model)?.engine) ? undefined : model; }, remoteOf, liveGen: (model) => loadouts.isStrata(loadouts.get(model)?.engine), ensureEngine, newSession: newSubSession,
+const runs = createRuns({ nameOf: (model) => loadouts.get(model)?.name || model, llama, runTool: runToolSeen, toolList, isEnabled, chatFile, updateChat, statusOf, modelState, visionOf, loadImage, keepImages, imagePathsIn, uploadPath, getConfig, nCtx, nSlots, samplingFor: loadouts.samplingFor, templateEffortOnly, templateInfo, oneAtATime: (model) => loadouts.isStrata(loadouts.get(model)?.engine), engineModel: (model) => { const rm = remoteOf(model); if (rm) return rm.model; return loadouts.isStrata(loadouts.get(model)?.engine) ? undefined : model; }, remoteOf, liveGen: (model) => loadouts.isStrata(loadouts.get(model)?.engine), ensureEngine, newSession: newSubSession,
   filesDirOf: (sid) => ws.filesDir(ws.workspaceOf(sid) || ws.DEFAULT), mcpCwd: (server) => mcp.cwdOf(server), mcpPaths: (server) => mcp.pathsMode(server),
   memoryWs: (sid) => { const w = ws.workspaceOf(sid) || ws.DEFAULT; return ws.memoryOn(w) ? w : null; },
   continuousWs: (sid) => ws.continuousOf(ws.workspaceOf(sid) || ws.DEFAULT),
-  extrasOff: (model) => !!(remoteOf(model) && loadouts.get(model)?.extras === false), // a connected loadout with memory and titles off (they're extra paid calls) externalEngine: () => !!process.env.LLAMA_URL,
+  externalEngine: () => !!process.env.LLAMA_URL,
   workspaceSessions: async (w) => (await ws.allSessions()).filter((x) => x.ws === w).map((x) => x.chat) });
 // A sub-agent's session (runs.js run_agent): in its main session's workspace, marked with parent so the sidebar hides it.
 async function newSubSession(parentId, data) {

@@ -127,6 +127,7 @@
   .loaded .dot { background:var(--green); box-shadow:0 0 6px var(--green); }
   .loading .dot { background:var(--amber); animation:pulse 1s infinite; }
   .failed .dot { background:var(--red); }
+  .connected .dot { background:var(--green); box-shadow:0 0 6px var(--green); }
   @keyframes pulse { 50% { opacity:.3; } }
   .name { flex:1; min-width:0; }
   .name .id { font-family:ui-monospace,Consolas,monospace; font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -520,12 +521,13 @@
 
   <section data-tab="models">
     <h2>Models</h2>
-    <div class="lead">Model files in the models folder, and models llama.cpp downloaded itself (external). Delete a file, or create a loadout for one (load and eject on the Loadouts tab).</div>
+    <div class="lead">Model files in the models folder, models llama.cpp downloaded itself (external), and the models each connected engine offers. Delete a file, or create a loadout for a model (load and eject on the Loadouts tab).</div>
     <div id="note"></div>
   <div class="summary">
     <span id="counts"></span>
   </div>
   <div class="list" id="list"><div class="empty">Loading…</div></div>
+  <div id="provList"></div>
   </section>
 
   <section data-tab="install">
@@ -665,6 +667,43 @@ async function refresh() {
     if (l) { m.status = byId.get(l.id).status; m.via = { id: l.id, name: l.name }; }
   }
   render();
+  provLoad();
+}
+
+// Connected engines on the Models tab: each one's models as its endpoint lists them (the server's 30 s check),
+// the loadouts that use each, and Create Loadout. An engine that lists none, or doesn't answer, says so.
+const provData = new Map(); // engine id -> {ok, models, error}
+async function provLoad() {
+  const engs = (loMeta?.engines || []).filter((e) => e.type === "openai");
+  for (const id of [...provData.keys()]) if (!engs.some((e) => e.id === id)) provData.delete(id);
+  await Promise.all(engs.map((e) => fetch(`/api/engines/${encodeURIComponent(e.id)}/models`).then((r) => r.json())
+    .then((j) => provData.set(e.id, j), () => provData.set(e.id, { ok: false, error: "qqstudio didn't answer", models: [] }))));
+  provRender();
+}
+function provRender() {
+  const box = $("provList"); box.innerHTML = "";
+  for (const e of (loMeta?.engines || []).filter((x) => x.type === "openai")) {
+    const j = provData.get(e.id), url = engData?.engines?.find((x) => x.id === e.id)?.url, n = j?.models?.length || 0;
+    box.appendChild(el("h3", "eng-h", e.name));
+    box.appendChild(el("div", "eng-sub", ["Connected engine", url, !j ? "checking…" : j.ok ? `${n} model${n === 1 ? "" : "s"}` : "unreachable"].filter(Boolean).join(" · ")));
+    const list = box.appendChild(el("div", "list"));
+    if (!j) { list.appendChild(el("div", "empty", "Checking the engine…")); continue; }
+    if (!j.ok) { list.appendChild(el("div", "empty", `Unreachable: ${j.error || "no answer"}`)); continue; }
+    if (!n) { list.appendChild(el("div", "empty", "No models available from this engine.")); continue; }
+    for (const name of j.models) {
+      const row = list.appendChild(el("div", "row connected"));
+      row.appendChild(el("span", "dot"));
+      const nm = row.appendChild(el("div", "name"));
+      nm.appendChild(el("div", "idrow")).appendChild(el("div", "id", name)).title = name;
+      const mkRow = nm.appendChild(el("div", "used-by")), ub = nm.appendChild(el("div", "used-by"));
+      const uses = loList.filter((l) => l.engine === e.id && l.remoteModel === name);
+      if (!uses.length) ub.textContent = "No loadout yet";
+      else { ub.appendChild(document.createTextNode("Loadouts: ")); uses.forEach((l, k) => { if (k) ub.appendChild(document.createTextNode(", ")); const a = ub.appendChild(el("a", null, l.name)); a.onclick = () => { location.hash = "#loadouts"; loEditOpen(l.id); }; }); }
+      const mk = mkRow.appendChild(el("a", "mk", "Create Loadout"));
+      mk.title = "Create a loadout for this model on " + e.name;
+      mk.onclick = () => { location.hash = "#loadouts"; loEditOpen("new", { engine: e.id, remoteModel: name, name }); };
+    }
+  }
 }
 
 function render() {
@@ -1085,7 +1124,7 @@ async function loLoad() {
 function loSummary(l) {
   if (l.remoteModel !== undefined) { // a connected engine's loadout
     const smp = Object.entries(l.sampling || {}).map(([k, v]) => `${k.replace(/_/g, "-")} ${v}`);
-    return [l.remoteModel, l.context ? `ctx ${Number(l.context).toLocaleString()}` : "", l.vision && "vision", l.extras === false && "memory and titles off", smp.join(" ")].filter(Boolean).join(" · ");
+    return [l.remoteModel, l.context ? `ctx ${Number(l.context).toLocaleString()}` : "", l.vision && "vision", smp.join(" ")].filter(Boolean).join(" · ");
   }
   const parts = [l.model + (l.hfRepo || l.modelPath ? " · external" : "")];
   if (l.load?.["ctx-size"]) parts.push(`ctx ${Number(l.load["ctx-size"]).toLocaleString()}`);
@@ -1373,7 +1412,6 @@ async function loEditRemote(id, src) {
   }).catch(() => { mr.help.textContent = "The endpoint didn't answer: type the model name."; });
   const ctxIn = txt(src.context || "", "blank = 131,072"); row(rows, "Context size", ctxIn, "The model's context window in tokens, as the provider states it. qqstudio compacts the conversation at 90% of it.");
   const visIn = chk(src.vision); row(rows, "Vision", visIn, "The model reads pictures (images from tools and pasted ones are sent to it).");
-  const extIn = chk(src.extras !== false); row(rows, "Memory and titles", extIn, "Workspace memory updates and automatic session titles. They're extra requests after each reply, so on a paid endpoint they cost tokens.");
   const exp = form.appendChild(el("details", "lo-expert"));
   exp.appendChild(el("summary", null, "Sampling"));
   const er = exp.appendChild(el("div", "lo-rows"));
@@ -1386,7 +1424,7 @@ async function loEditRemote(id, src) {
   const collect = () => {
     const sampling = {}; for (const [k, inp] of Object.entries(sIn)) if (inp.value.trim()) sampling[k] = inp.value.trim();
     return { name: nameIn.value.trim(), engine: engIn.value, remoteModel: modelSel.value === TYPE ? typed.value.trim() : modelSel.value,
-      context: ctxIn.value.trim(), vision: visIn.checked, extras: extIn.checked, sampling };
+      context: ctxIn.value.trim(), vision: visIn.checked, sampling };
   };
   engIn.onchange = () => { // another engine: a connected one keeps this form, a local one gets its own
     const c = collect();

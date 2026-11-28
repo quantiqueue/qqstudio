@@ -315,7 +315,7 @@ function clean(input, prev = {}) {
       if (c && !(/^\d+$/.test(c) && Number(c) >= 1024)) throw Object.assign(new Error("Context size must be a number of tokens (at least 1024), or blank"), { status: 400 });
       if (c) l.context = Number(c); else delete l.context;
     }
-    if (typeof input.extras === "boolean") { if (input.extras) delete l.extras; else l.extras = false; }
+    delete l.extras; // the old per-loadout "Memory and titles" switch: memory is the workspace's setting
     if (!l.remoteModel) throw Object.assign(new Error("Pick or type the model name the endpoint serves"), { status: 400 });
     delete l.model; delete l.modelPath; delete l.hfRepo; l.load = {}; l.other = "";
     return l;

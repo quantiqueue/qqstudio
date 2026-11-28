@@ -546,8 +546,8 @@
 <div id="wsDialog" class="modal" hidden><form class="dlg" id="wsForm">
   <h3 id="wsDlgTitle">New workspace</h3>
   <label>Name<input id="wsName" maxlength="80" autocomplete="off" required></label>
-  <label>Description <small>(also given to the model as instructions for every session here)</small><textarea id="wsDesc" maxlength="4000" rows="5"></textarea></label>
-  <label class="opt"><input type="checkbox" id="wsMem"><span class="txt">Memory<small>Sessions here keep what matters for later sessions: preferences, facts about the project, decisions. It happens by itself after each reply.</small></span></label>
+  <label>Description <small>(with Memory on, also given to the model as instructions for every session here)</small><textarea id="wsDesc" maxlength="4000" rows="5"></textarea></label>
+  <label class="opt"><input type="checkbox" id="wsMem"><span class="txt">Memory<small>Sessions here keep what matters for later sessions: preferences, facts about the project, decisions. It happens by itself after each reply. The model also gets the workspace's name and description.</small></span></label>
   <label class="opt"><input type="checkbox" id="wsCont"><span class="txt">Continuous Work<small>Tasks keep working until done or stopped, and you can still steer them with messages. Every tool runs without asking, and repeat checks only leave a note.</small></span></label>
   <div class="cw-limits" id="wsLimits" hidden>Limit per task <input type="number" id="wsLimMin" min="0" placeholder="none"> minutes <input type="number" id="wsLimTok" min="0" placeholder="none"> thousand tokens</div>
   <div class="err" id="wsErr"></div>
@@ -1214,8 +1214,10 @@ function systemPrompt(specs = activeTools(), pinned = [], deferred = deferredGro
   lines.push("After you have what you need, answer concisely.");
   const w = curWs();
   if (w) {
-    out0 = `\n\nThis session is in the workspace "${w.name}". Its folder is ${w.dir}. Save files you create there unless the user names another place.`;
-    if (w.description.trim()) out0 += `\nWorkspace instructions:\n${w.description.trim()}`;
+    // The workspace's name and description go to the model only with workspace memory on; the folder always (file tools need it)
+    out0 = w.memory ? `\n\nThis session is in the workspace "${w.name}". Its folder is ${w.dir}.` : `\n\nThis session's folder is ${w.dir}.`;
+    out0 += " Save files you create there unless the user names another place.";
+    if (w.memory && w.description.trim()) out0 += `\nWorkspace instructions:\n${w.description.trim()}`;
   }
   let out = lines.join(" ") + out0;
   if (deferred.length) out += "\n\nMore tools you can turn on. When a task needs one of these groups, call enable_tools with its name first; its tools can be called right after:\n" +
@@ -2132,7 +2134,7 @@ async function renderWsView() {
   head.appendChild(el("h2", null, w.name));
   const edit = head.appendChild(el("button", null, "Edit")); edit.type = "button"; edit.onclick = () => wsDialog(w);
   const ns = head.appendChild(el("button", "primary", "＋ New session")); ns.type = "button"; ns.onclick = () => newChat(id);
-  v.appendChild(el("div", "wsv-desc" + (w.description.trim() ? "" : " none"), w.description.trim() || "No description. Edit to add one; it is also given to the model as instructions."));
+  v.appendChild(el("div", "wsv-desc" + (w.description.trim() ? "" : " none"), w.description.trim() || "No description. Edit to add one; with Memory on, it is also given to the model as instructions."));
   const sessions = chatList.filter((c) => (c.workspace || defaultWs) === id);
   v.appendChild(el("h3", null, `Sessions · ${sessions.length}`));
   if (!sessions.length) v.appendChild(el("div", "wsv-empty", "No sessions yet."));
@@ -2143,7 +2145,7 @@ async function renderWsView() {
       const dot = dotOf(c);
       if (dot) { const sp = it.appendChild(el("span", "run-dot " + dot[0])); sp.title = dot[1]; sp.style.cssText = "width:7px;height:7px;border-radius:50%;flex:none;background:" + (dot[0] === "waiting" ? "#e3b04b" : dot[0] === "unread" ? "#4fc98a" : "var(--accent)"); }
       it.appendChild(el("span", "t", c.title || "Untitled"));
-      if (c.model) it.appendChild(el("small", null, c.model));
+      if (c.model) it.appendChild(el("small", null, modelMeta[c.model]?.name || c.model)); // the loadout's name
       it.appendChild(el("small", null, ago(c.updated || 0)));
       it.onclick = () => loadChat(c.id);
     }
@@ -2703,7 +2705,7 @@ async function startRun(c) {
       .map((x) => fetch("/api/skills/get?name=" + encodeURIComponent(x.name)).then((r) => (r.ok ? r.json() : null)).catch(() => null)))).filter(Boolean);
     const tp = thinkParams(c);
     const r = await fetch("/api/runs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
-      chatId: c.id, model: modelSel.value, system: systemPrompt(specs, pinned, deferred), tools: specs.map((s) => s.spec),
+      chatId: c.id, model: modelSel.value, system: systemPrompt(specs, pinned, deferred), plainSystem: systemPrompt([], pinned, []), tools: specs.map((s) => s.spec), // plainSystem: for a model that can't take tools
       deferred: deferred.map((g) => ({ key: g.key, name: g.name, note: g.note, tools: g.tools.map((t) => t.spec) })),
       think: { body: tp.body, budget: tp.budget, message: thinkCfg.message },
     }) });

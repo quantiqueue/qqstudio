@@ -77,7 +77,7 @@ const COMPLETE_SPEC = { type: "function", function: { name: "task_complete",
   parameters: { type: "object", properties: { summary: { type: "string", description: "What you did and the result, in a few sentences" } }, required: ["summary"] } } };
 const REPEAT_NOTE = "\n\n[Note from qqstudio, not the user: this is the same call with the same result 3 steps in a row. If you're waiting for a background command, use check_background with wait; otherwise try something different.]";
 
-module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, continuousWs = () => null, remoteOf = () => null, extrasOff = () => false, externalEngine = () => false, workspaceSessions = async () => [] }) {
+module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, continuousWs = () => null, remoteOf = () => null, externalEngine = () => false, workspaceSessions = async () => [], nameOf = (m) => m }) {
   const runs = new Map(); // chatId -> run
 
   // ---------- prompt cache ----------
@@ -263,7 +263,8 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
   const wire = (b) => {
     const rm = remoteOf(b.model), n = engineModel(b.model);
     let out = b;
-    if (n !== b.model) { const { model, ...rest } = b; out = n ? { ...rest, model: n } : rest; }
+    if (b.tools && noTools.has(toolsKey(b.model))) { const { tools, tool_choice, ...rest } = b; out = rest; } // a model that refused tools
+    if (n !== b.model) { const { model, ...rest } = out; out = n ? { ...rest, model: n } : rest; }
     return rm ? forRemote(out) : out;
   };
   // An OpenAI-compatible endpoint (engine type "openai") gets only standard fields: llama.cpp's extras are dropped (routers
@@ -277,6 +278,23 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     if (rest.max_tokens == null) delete rest.max_tokens;
     return rest;
   }
+  // Models the engine said can't take tools (Ollama: "<model> does not support tools", HTTP 400): their requests go without
+  // tools from then on (until qqstudio restarts), and the model answers as a plain chat. Keyed by loadout and the model it sends.
+  const noTools = new Set();
+  const toolsKey = (model) => model + "\u0000" + (remoteOf(model)?.model || "");
+  const TOOLS_REFUSED = /does not support tools|tools? (?:are|is) not supported|does not support (?:function|tool)[ _-]?call/i;
+  // r: a refused request (not yet read). True when it refused because of tools; then the caller sends it again (wire drops them).
+  const refusedTools = async (model, body, r) => {
+    if (r.ok || r.status !== 400 || !body.tools || noTools.has(toolsKey(model))) return false;
+    const t = await r.clone().text().catch(() => "");
+    if (!TOOLS_REFUSED.test(t)) return false;
+    noTools.add(toolsKey(model));
+    console.log(`[run] ${model}: the model doesn't support tools; sending its requests without them`);
+    return true;
+  };
+  // The instructions for a model that can't take tools: the page's prompt built with no tools (it describes none, so the
+  // model isn't shown tools it can't call) plus the workspace memory. Otherwise the session's own.
+  const sysFor = (run) => (noTools.has(toolsKey(run.model)) && run.plainSystem ? run.plainSystem + (run.memWs ? memory.section(run.memSnap) : "") : run.system);
   const chatUrl = (model) => remoteOf(model)?.chat || `${llama.url()}/v1/chat/completions`;
   const reqHeaders = (model) => { const rm = remoteOf(model); return { "Content-Type": "application/json", ...(rm && rm.key ? { Authorization: "Bearer " + rm.key } : {}) }; };
   const noRender = new Set(); // engines (by command line) that answered /apply-template with 404
@@ -325,7 +343,8 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         if (out) return out;
       }
     }
-    const r = await fetch(chatUrl(body.model), { method: "POST", headers: reqHeaders(body.model), body: JSON.stringify(wire({ ...body, stream: true })), signal });
+    let r = await fetch(chatUrl(body.model), { method: "POST", headers: reqHeaders(body.model), body: JSON.stringify(wire({ ...body, stream: true })), signal });
+    if (await refusedTools(body.model, body, r)) r = await fetch(chatUrl(body.model), { method: "POST", headers: reqHeaders(body.model), body: JSON.stringify(wire({ ...body, stream: true })), signal });
     if (!r.ok) { const t = await r.text().catch(() => ""); let m = t; try { const j = JSON.parse(t); m = j.error?.message || j.error || t; } catch {} throw new Error(m || r.statusText); }
     const dec = new TextDecoder(), calls = [];
     let buf = "", text = "", thought = "", ended = false;
@@ -376,7 +395,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     let title = ""; try { title = (await readChat(run.id)).title || ""; } catch {}
     const here = `"${title.slice(0, 60) || "Untitled"}" (${run.id})`;
     const body = { model: run.model, ...samplingFor(run.model), ...(await memoryThink(run)), temperature: 0.2, max_tokens: 2000,
-      messages: [{ role: "system", content: run.system }, ...msgs, { role: "user", content: memory.UPDATE_PROMPT(cur, memory.tokens(cur), cap, here) + (wantTitle ? memory.TITLE_ASK : "") }] };
+      messages: [{ role: "system", content: sysFor(run) }, ...msgs, { role: "user", content: memory.UPDATE_PROMPT(cur, memory.tokens(cur), cap, here) + (wantTitle ? memory.TITLE_ASK : "") }] };
     if (run.tools.length) body.tools = run.tools; // the same tool list as the session's requests (it's part of the prompt)
     const slot = slotOf.get(run.id);
     if (slot !== undefined) body.id_slot = slot;
@@ -471,7 +490,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     memJobs.set(run.id, ctl);
     (async () => {
       try {
-        let wantTitle = false; try { wantTitle = !extrasOff(run.model) && needsTitle(await readChat(run.id)); } catch {}
+        let wantTitle = false; try { wantTitle = needsTitle(await readChat(run.id)); } catch {}
         if (!run.memWs) { if (wantTitle) await titlePass(run, ctl.signal); return; }
         await memoryPass(run, ctl.signal, wantTitle); if (!ctl.signal.aborted) await memoryTidy(run, ctl.signal);
       }
@@ -605,7 +624,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     const add = [...run.used].filter((n) => run.lazy.has(n) && !run.promoted.has(n));
     for (const n of add) run.promoted.add(n);
     for (const n of run.lazy.keys()) run.listed.add(n);
-    if (run.memWs) { run.memSnap = memory.text(run.memWs); run.baseSystem = run.pageSystem + memory.section(run.memSnap); } // a fresh snapshot of the memory
+    if (run.memWs) { run.memSnap = memory.text(run.memWs); run.baseSystem = run.pageSystem + (run.cw && !run.parentRun ? CW_PROMPT : "") + memory.section(run.memSnap); } // a fresh snapshot of the memory
     setTools(run);
     setSystem(run);
     if (add.length) console.log(`[run] ${run.id} full details for ${add.length} tools on request: ${add.join(", ")}`);
@@ -653,7 +672,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
       await syncAgentSpec(run).catch(() => {}); // run_agent's description says how many run at once
       sent = true;
       const body = {
-        model, messages: [{ role: "system", content: run.system }, ...(await modelMessages(run))],
+        model, messages: [{ role: "system", content: sysFor(run) }, ...(await modelMessages(run))],
         return_progress: true, stream_options: { include_usage: true }, ...samplingFor(model),
         ...(run.think.body?.chat_template_kwargs?.enable_thinking === false ? offEffort(run.think.body, await effortOnly(model)) : run.think.body), stream: true,
         max_tokens: run.maxTokens,
@@ -668,6 +687,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         try {
           r = await fetch(chatUrl(model), { method: "POST", headers: reqHeaders(model), body: JSON.stringify(wire(body)), signal: run.abort.signal });
         } catch (e) { if (!remote || tries >= 3 || run.abort.signal.aborted) throw e; r = null; }
+        if (r && await refusedTools(model, body, r)) { await r.text().catch(() => {}); body.messages[0] = { role: "system", content: sysFor(run) }; tries--; continue; } // again, without tools
         if (r && (r.ok || !remote || tries >= 3 || !(r.status === 429 || r.status >= 500))) break;
         const ra = r ? Number(r.headers.get("retry-after")) : 0, wait = Math.min(ra > 0 ? ra * 1000 : 2000 * 2 ** tries, 30000);
         if (r) await r.text().catch(() => {});
@@ -781,7 +801,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           }
           if (Date.now() - lastSave > SAVE_EVERY_MS && (cur.content || cur.reasoning)) {
             lastSave = Date.now();
-            const p = { role: "assistant", content: cur.content, _meta: `${model} · interrupted`, _partial: true };
+            const p = { role: "assistant", content: cur.content, _meta: `${nameOf(model)} · interrupted`, _partial: true };
             if (cur.reasoning) p._reasoning = cur.reasoning;
             save(run, p);
           }
@@ -847,9 +867,10 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     // with no thinking before it, the engine's own generation time is the reply's (4,988 tokens showed "0.0s" at 28.0 tok/s).
     const engineSecs = replied && g.base === 0 && timings?.predicted_ms > 0 ? timings.predicted_ms / 1000 : 0;
     const secs = Math.max((Date.now() - (replied ? g.t0 : t0)) / 1000, engineSecs).toFixed(1);
-    const meta = `${model} · ${secs}s` +
+    const meta = `${nameOf(model)} · ${secs}s` + // the loadout's name, as the user named it
       (replied ? ` · ${g.n} tok` + (timings?.predicted_per_second ? ` @ ${timings.predicted_per_second.toFixed(1)} tok/s` : "") : "") +
-      (run.stopped ? " · stopped" : interrupted ? " · interrupted" : looped ? " · stopped: repeating" : runaway ? " · stopped: repeated tool calls" : finish === "length" ? " · cut off (length limit)" : "");
+      (run.stopped ? " · stopped" : interrupted ? " · interrupted" : looped ? " · stopped: repeating" : runaway ? " · stopped: repeated tool calls" : finish === "length" ? " · cut off (length limit)" : "") +
+      (run.tools.length && noTools.has(toolsKey(model)) ? " · answered without tools (the model doesn't support them)" : "");
     const thinkSecs = think0 === null ? null : +(((think1 ?? Date.now()) - think0) / 1000).toFixed(1);
     const tb = run.think.budget, note = (run.think.message || "").trim();
     const budgetHit = !!(cur.reasoning && tb > 0 && (cur.reasoning.length / 3.6 >= tb * 0.9 || (note && cur.reasoning.trim().endsWith(note))));
@@ -1617,14 +1638,14 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     }
     // Workspace memory: the session's snapshot (taken now if it has none) and the memory tool. Sub-agents get the
     // snapshot through their instructions (built from the main session's) and no tool: they don't write to memory.
-    const memWs = opts.parentRun || extrasOff(body.model) ? null : memoryWs(id);
+    const memWs = opts.parentRun ? null : memoryWs(id);
     const memSnap = memWs ? (typeof chat.memory === "string" ? chat.memory : memory.text(memWs)) : null;
     if (memWs) tools.push(memory.SPEC(memCap()), READ_SESSION_SPEC);
     if (cw && !opts.parentRun) tools.push(COMPLETE_SPEC);
     const pageSystem = String(body.system || "");
     const budget = body.think?.budget;
     const run = {
-      id, model: body.model, pageSystem, baseSystem: pageSystem + (cw && !opts.parentRun ? CW_PROMPT : "") + (memWs ? memory.section(memSnap) : ""), system: "", baseTools: tools, tools: [], allowed: new Set(),
+      id, model: body.model, pageSystem, plainSystem: String(body.plainSystem || ""), baseSystem: pageSystem + (cw && !opts.parentRun ? CW_PROMPT : "") + (memWs ? memory.section(memSnap) : ""), system: "", baseTools: tools, tools: [], allowed: new Set(),
       memWs, memSnap,
       cw, cwNudges: 0, completed: null, toolAbort: null, // Continuous Work: its limits, nudges in a row, task_complete's summary
       vision: visionOf(body.model), imgCache: new Map(),
