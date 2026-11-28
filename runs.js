@@ -149,8 +149,10 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
   async function modelMessages(run) {
     const all = run.messages;
     run = { ...run, messages: all.slice(lastSummary(all)) }; // compacted turns are replaced by their summary
+    const think = !!remoteOf(run.model); // a connected endpoint gets each earlier step's thinking back (see thinkRefused)
     const plain = run.messages.map((m) => {
       const base = stripUi(m);
+      if (think && m.role === "assistant" && m._reasoning) base.reasoning = m._reasoning;
       const note = m.role === "user" && [pathNote(m._images), filesNote(m._files)].filter(Boolean).join("\n");
       return note ? { ...base, content: (typeof base.content === "string" && base.content ? base.content + "\n\n" : "") + note } : base;
     });
@@ -264,6 +266,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     const rm = remoteOf(b.model), n = engineModel(b.model);
     let out = b;
     if (b.tools && noTools.has(toolsKey(b.model))) { const { tools, tool_choice, ...rest } = b; out = rest; } // a model that refused tools
+    if (thinkOff.has(b.model) && out.messages?.some((m) => m.reasoning)) out = { ...out, messages: out.messages.map(({ reasoning, ...m }) => m) };
     if (n !== b.model) { const { model, ...rest } = out; out = n ? { ...rest, model: n } : rest; }
     return rm ? forRemote(out) : out;
   };
@@ -295,6 +298,18 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
   // The instructions for a model that can't take tools: the page's prompt built with no tools (it describes none, so the
   // model isn't shown tools it can't call) plus the workspace memory. Otherwise the session's own.
   const sysFor = (run) => (noTools.has(toolsKey(run.model)) && run.plainSystem ? run.plainSystem + (run.memWs ? memory.section(run.memSnap) : "") : run.system);
+  // Earlier thinking goes back to a connected endpoint as each assistant message's "reasoning" (what Ollama reads; Qwen3.5
+  // there needs it: without it the model often never closes its thinking, and the answer lands inside it or is lost). An
+  // endpoint that refuses the field (HTTP 400 naming it) is asked again without it, from then on (until qqstudio restarts).
+  const thinkOff = new Set();
+  const thinkRefused = async (model, body, r) => {
+    if (r.ok || r.status !== 400 || thinkOff.has(model) || !body.messages?.some((m) => m.reasoning)) return false;
+    const t = await r.clone().text().catch(() => "");
+    if (!/reasoning/i.test(t)) return false;
+    thinkOff.add(model);
+    console.log(`[run] ${model}: the endpoint refused earlier thinking in messages; sending it without`);
+    return true;
+  };
   const chatUrl = (model) => remoteOf(model)?.chat || `${llama.url()}/v1/chat/completions`;
   const reqHeaders = (model) => { const rm = remoteOf(model); return { "Content-Type": "application/json", ...(rm && rm.key ? { Authorization: "Bearer " + rm.key } : {}) }; };
   const noRender = new Set(); // engines (by command line) that answered /apply-template with 404
@@ -688,6 +703,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           r = await fetch(chatUrl(model), { method: "POST", headers: reqHeaders(model), body: JSON.stringify(wire(body)), signal: run.abort.signal });
         } catch (e) { if (!remote || tries >= 3 || run.abort.signal.aborted) throw e; r = null; }
         if (r && await refusedTools(model, body, r)) { await r.text().catch(() => {}); body.messages[0] = { role: "system", content: sysFor(run) }; tries--; continue; } // again, without tools
+        if (r && await thinkRefused(model, body, r)) { await r.text().catch(() => {}); tries--; continue; } // again, without earlier thinking
         if (r && (r.ok || !remote || tries >= 3 || !(r.status === 429 || r.status >= 500))) break;
         const ra = r ? Number(r.headers.get("retry-after")) : 0, wait = Math.min(ra > 0 ? ra * 1000 : 2000 * 2 ** tries, 30000);
         if (r) await r.text().catch(() => {});
