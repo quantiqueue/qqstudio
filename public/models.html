@@ -487,6 +487,13 @@
       <div class="muted" style="margin:-4px 0 10px 108px">What a message does when you send it while a reply is running. <b>Steer</b>: the model sees it after its current step (a thought, a reply or a tool run) ends. <b>Queue</b>: it waits until the whole reply is done. <b>Interrupt</b>: it cuts the step in flight, keeps what was written so far, and the model reacts at once. A sent message waits above the composer, where each one can be changed to another mode or cancelled. Several steers or queued messages are joined into one message. Stop clears them all.</div>
     </div>
 
+    <h2 style="margin-top:28px; font-size:15px">Continuous Work</h2>
+    <div class="srv">
+      <div class="field"><label for="cwMin">Limit per task</label><input type="text" id="cwMin" inputmode="numeric" placeholder="none" style="max-width:70px"><span class="muted">minutes</span><input type="text" id="cwTok" inputmode="numeric" placeholder="none" style="max-width:80px"><span class="muted">thousand tokens</span></div>
+      <div class="muted" style="margin:-4px 0 10px 108px">For sessions whose tool approval is Continuous Work: a task stops when it has run this long, or when the model has written this many tokens (its sub-agents included; prompt tokens don't count). Leave blank for no limit.</div>
+      <div style="margin-left:108px; display:flex; gap:10px; align-items:center"><button id="cwSave" class="load">Save</button><span class="muted" id="cwOut"></span></div>
+    </div>
+
     <h2 style="margin-top:28px; font-size:15px">Session Compaction</h2>
     <div class="srv">
       <div class="field"><label for="compactAt">Context Window Max</label><input type="text" id="compactAt" inputmode="numeric" placeholder="off" style="max-width:70px"><span class="muted">%</span></div>
@@ -904,7 +911,18 @@ $("defBudget").onchange = () => saveDefault({ budget: $("defBudget").value });
 fetch("/api/config").then((r) => r.json()).then((c) => {
   const t = c.thinking || { budgets: {} };
   showThinking(t); $("tbMsg").value = t.message || ""; $("replyTok").value = c.replyTokens || ""; $("compactAt").value = c.compactAt || ""; $("memTok").value = c.memoryTokens || ""; $("maskSecrets").checked = c.maskSecrets !== false; $("midTurn").value = c.midTurn || "steer";
+  $("cwMin").value = c.cwLimitMin || ""; $("cwTok").value = c.cwLimitTokens ? Math.round(c.cwLimitTokens / 1000) : "";
 }).catch(() => {});
+$("cwSave").onclick = async () => {
+  const num = (v) => { v = v.trim(); return v === "" ? 0 : Math.round(Number(v)); };
+  const min = num($("cwMin").value), tok = num($("cwTok").value);
+  if (!Number.isFinite(min) || min < 0 || !Number.isFinite(tok) || tok < 0) { $("cwOut").textContent = "Numbers only, or blank"; return; }
+  const r = await fetch("/api/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwLimitMin: min, cwLimitTokens: tok * 1000 }) }).catch(() => null);
+  const c = r && r.ok ? await r.json() : null;
+  if (c) { $("cwMin").value = c.cwLimitMin || ""; $("cwTok").value = c.cwLimitTokens ? Math.round(c.cwLimitTokens / 1000) : ""; }
+  $("cwOut").textContent = c ? "Saved" : "Error";
+  setTimeout(() => ($("cwOut").textContent = ""), 1500);
+};
 $("tbSave").onclick = async () => {
   const thinking = { message: $("tbMsg").value };
   const r = await fetch("/api/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ thinking, replyTokens: $("replyTok").value.trim() }) });

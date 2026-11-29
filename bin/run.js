@@ -1,5 +1,5 @@
 // qqstudio run: one task, headless. Starts qqstudio's server in this process (a free port, a throwaway data folder,
-// a Continuous Work workspace whose folder is the task's folder), runs the task to task_complete, prints the result
+// a workspace whose folder is the task's folder and a session in Continuous Work), runs the task to task_complete, prints the result
 // and exits. By default it uses the loadout loaded in qqstudio (the engine on 127.0.0.1:9931); --base-url points at
 // an OpenAI-compatible endpoint instead (engine type "openai": a hosted model, a router, a server elsewhere).
 "use strict";
@@ -151,7 +151,7 @@ module.exports = async function run(argv) {
     if (entries.engine) fs.writeFileSync(path.join(home, "engines.json"), JSON.stringify({ engines: [entries.engine] }));
   }
   // Settings for this run: the reply limit (an endpoint without --reply-tokens gets none: 0 = no max_tokens).
-  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ replyTokens: o.replyTokens || (endpoint ? 0 : 16384) }));
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ replyTokens: o.replyTokens || (endpoint ? 0 : 16384), cwLimitMin: o.limitMin || 0, cwLimitTokens: o.limitTokens || 0 }));
   if (o.logs) fs.mkdirSync(o.logs, { recursive: true });
   const logFile = o.logs ? fs.openSync(path.join(o.logs, "qqstudio.log"), "a") : null;
   const toLog = (...a) => { if (logFile !== null) fs.writeSync(logFile, a.map((x) => (typeof x === "string" ? x : require("util").inspect(x))).join(" ") + "\n"); };
@@ -197,7 +197,7 @@ module.exports = async function run(argv) {
   process.on("SIGINT", onSignal); process.on("SIGTERM", onSignal); process.on("SIGHUP", onSignal);
 
   try {
-    const w = await api("/workspaces", { method: "POST", body: { name: "Headless", memory: false, continuous: true, limitMin: o.limitMin, limitTokens: o.limitTokens, dir: o.cwd } });
+    const w = await api("/workspaces", { method: "POST", body: { name: "Headless", memory: false, dir: o.cwd } });
     const ws = w.workspace;
     const t = await api("/tools");
     const seeing = endpoint ? o.vision : !!(lo && lo.loadout && lo.loadout.vision); // a model that reads pictures keeps show_image (to look at an image file)
@@ -208,7 +208,7 @@ module.exports = async function run(argv) {
       : o.effort === "none" ? { body: { chat_template_kwargs: { enable_thinking: false }, reasoning_budget_tokens: 0, thinking_budget_tokens: 0 }, budget: 0 }
       : { body: { chat_template_kwargs: { reasoning_effort: o.effort } }, budget: null };
     chatId = "run" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-    await api("/chats/" + chatId, { method: "PUT", body: { id: chatId, workspace: ws.id, title: "qqstudio run", mode: "auto", messages: [{ role: "user", content: o.task }] } });
+    await api("/chats/" + chatId, { method: "PUT", body: { id: chatId, workspace: ws.id, title: "qqstudio run", mode: "continuous", messages: [{ role: "user", content: o.task }] } });
     await api("/runs", { method: "POST", body: { chatId, model, system: systemPrompt(tools.map((x) => x.name), ws.dir), tools: tools.map((x) => x.spec), think } });
     const shown = endpoint ? o.model : model;
     out({ type: "start", version: pkg.version, model: shown, engine: llamaUrl || o.baseUrl, cwd: ws.dir, effort: o.effort, context: o.context || null, reply_tokens: o.replyTokens || null, vision: seeing, tools: tools.map((x) => x.name) });

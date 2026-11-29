@@ -539,7 +539,6 @@ const runToolSeen = async (...a) => { try { return await runTool(...a); } finall
 const runs = createRuns({ nameOf: (model) => loadouts.get(model)?.name || model, llama, runTool: runToolSeen, toolList, isEnabled, chatFile, updateChat, statusOf, modelState, visionOf, loadImage, keepImages, imagePathsIn, uploadPath, getConfig, nCtx, nSlots, samplingFor: loadouts.samplingFor, templateEffortOnly, templateInfo, oneAtATime: (model) => loadouts.isStrata(loadouts.get(model)?.engine), engineModel: (model) => { const rm = remoteOf(model); if (rm) return rm.model; return loadouts.isStrata(loadouts.get(model)?.engine) ? undefined : model; }, remoteOf, liveGen: (model) => loadouts.isStrata(loadouts.get(model)?.engine), ensureEngine, newSession: newSubSession,
   filesDirOf: (sid) => ws.filesDir(ws.workspaceOf(sid) || ws.DEFAULT), mcpCwd: (server) => mcp.cwdOf(server), mcpPaths: (server) => mcp.pathsMode(server),
   memoryWs: (sid) => { const w = ws.workspaceOf(sid) || ws.DEFAULT; return ws.memoryOn(w) ? w : null; },
-  continuousWs: (sid) => ws.continuousOf(ws.workspaceOf(sid) || ws.DEFAULT),
   externalEngine: () => !!process.env.LLAMA_URL,
   workspaceSessions: async (w) => (await ws.allSessions()).filter((x) => x.ws === w).map((x) => x.chat) });
 // A sub-agent's session (runs.js run_agent): in its main session's workspace, marked with parent so the sidebar hides it.
@@ -899,7 +898,7 @@ const lazyInfo = () => ({ lazyAt: lazyTools.threshold(getConfig()), serverTokens
 const THINK_DEFAULTS = { budgets: { low: 1024, medium: 4096, high: 16384 }, message: "", effort: "medium", budget: "unlimited" };
 const EFFORTS = ["default", "off", "low", "medium", "high", "max"]; // "default" is shown as Auto (nothing sent)
 const BUDGETS = ["auto", "off", "low", "medium", "high", "unlimited"]; // low/medium/high: the caps in budgets
-const CONFIG_DEFAULTS = { modelsFolder: DATA.models, replyTokens: 16384, compactAt: 90, maskSecrets: true, lazyToolsAt: 3000, memoryTokens: 2000, midTurn: "steer" }; // memoryTokens: workspace memory cap; midTurn: what a message sent during a reply does (steer, queue or interrupt)
+const CONFIG_DEFAULTS = { modelsFolder: DATA.models, replyTokens: 16384, compactAt: 90, maskSecrets: true, lazyToolsAt: 3000, memoryTokens: 2000, midTurn: "steer", cwLimitMin: 0, cwLimitTokens: 0 }; // memoryTokens: workspace memory cap; midTurn: what a message sent during a reply does (steer, queue or interrupt)
 const AGENT_DEFAULTS = { maxActive: 1, reportWords: 300, instructions: "" }; // Settings > Agents // replyTokens: output cap per model call (0 = none); compactAt: % of the context window that triggers compaction (0 = off)
 function getConfig() {
   const c = DATA.readJson(DATA.config, {});
@@ -925,6 +924,10 @@ async function handleConfig(req, res) {
     }
     if ("compactAt" in patch) { const v = patch.compactAt === "" || patch.compactAt == null ? 0 : Math.round(Number(patch.compactAt)); if (Number.isFinite(v) && v >= 0 && v <= 99) cur.compactAt = v; }
     if (["steer", "queue", "interrupt"].includes(patch.midTurn)) cur.midTurn = patch.midTurn;
+    for (const [k, max] of [["cwLimitMin", 24 * 60], ["cwLimitTokens", 1e9]]) if (k in patch) { // Continuous Work's limits per task; blank/0 = none
+      const v = patch[k] === "" || patch[k] == null ? 0 : Math.round(Number(patch[k]));
+      if (Number.isFinite(v) && v >= 0) cur[k] = Math.min(v, max);
+    }
     if ("memoryTokens" in patch) { const v = Math.round(Number(patch.memoryTokens)); if (Number.isFinite(v) && v >= 200 && v <= 20000) cur.memoryTokens = v; }
     if ("lazyToolsAt" in patch) { const v = patch.lazyToolsAt === "" || patch.lazyToolsAt == null ? 0 : Math.round(Number(patch.lazyToolsAt)); if (Number.isFinite(v) && v >= 0) cur.lazyToolsAt = v; }
     if ("replyTokens" in patch) { const v = patch.replyTokens === "" || patch.replyTokens == null ? 0 : Math.round(Number(patch.replyTokens)); if (Number.isFinite(v) && v >= 0) cur.replyTokens = v; }
@@ -977,7 +980,7 @@ async function handleChats(req, res) {
         if (!c) return null;
         if (typeof patch.title === "string") { c.title = patch.title.slice(0, 200); c.titled = true; } // the user's title: never replaced by an automatic one
         if (patch.unread === false) delete c.unread;
-        if (patch.mode === "manual" || patch.mode === "auto") c.mode = patch.mode;
+        if (["manual", "auto", "continuous"].includes(patch.mode)) c.mode = patch.mode;
         if (typeof patch.model === "string") c.model = patch.model;
         for (const k of ["skills", "mcp", "cats"]) if (patch[k] && typeof patch[k] === "object") c[k] = patch[k];
         if (Array.isArray(patch.loaded)) c.loaded = patch.loaded.filter((x) => typeof x === "string");

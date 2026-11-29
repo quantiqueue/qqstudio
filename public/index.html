@@ -548,8 +548,6 @@
   <label>Name<input id="wsName" maxlength="80" autocomplete="off" required></label>
   <label>Description <small>(with Memory on, also given to the model as instructions for every session here)</small><textarea id="wsDesc" maxlength="4000" rows="5"></textarea></label>
   <label class="opt"><input type="checkbox" id="wsMem"><span class="txt">Memory<small>Sessions here keep what matters for later sessions: preferences, facts about the project, decisions. It happens by itself after each reply. The model also gets the workspace's name and description.</small></span></label>
-  <label class="opt"><input type="checkbox" id="wsCont"><span class="txt">Continuous Work<small>Tasks keep working until done or stopped, and you can still steer them with messages. Every tool runs without asking, and repeat checks only leave a note.</small></span></label>
-  <div class="cw-limits" id="wsLimits" hidden>Limit per task <input type="number" id="wsLimMin" min="0" placeholder="none"> minutes <input type="number" id="wsLimTok" min="0" placeholder="none"> thousand tokens</div>
   <div class="err" id="wsErr"></div>
   <div class="row"><button type="button" id="wsDel" class="danger" hidden>Delete workspace</button><span class="sp"></span>
     <button type="button" id="wsCancel">Cancel</button><button type="submit" class="primary" id="wsOk">Create</button></div>
@@ -895,27 +893,28 @@ $("effortBtn").onclick = (e) => { e.stopPropagation(); toggleEffort(); };
 $("effortMenu").onclick = (e) => e.stopPropagation();
 
 
-// ---------- per-chat mode (manual = ask per Settings, auto = never ask) ----------
+// ---------- per-chat mode (continuous = work until done, auto = never ask, manual = ask per Settings) ----------
 const MODES = [
-  ["manual", "⚠️", "Manual", "Ask before running tools marked \u201cAsk first\u201d in Settings"],
+  ["continuous", "🔁", "Continuous Work", "Keep working until the task is done or you stop it: every tool runs without asking, no questions. You can still steer with messages."],
   ["auto", "⏩", "Auto", "Run all enabled tools without asking"],
+  ["manual", "⚠️", "Manual", "Ask before running tools marked \u201cAsk first\u201d in Settings"],
 ];
+const modeKey = () => (MODES.some((x) => x[0] === chat.mode) ? chat.mode : "manual");
 function renderMode() {
-  const m = chat.mode === "auto" || contOn() ? "auto" : "manual";
+  const m = modeKey();
   const [, ic, name, desc] = MODES.find((x) => x[0] === m);
   const b = $("modeBtn");
-  b.textContent = contOn() ? "Continuous" : name;
-  b.title = contOn() ? "Continuous Work is on in this workspace: every tool runs without asking (change it in the workspace's settings)" : `Tool approval: ${name}. ${desc}`;
-  b.classList.toggle("auto", m === "auto");
+  b.textContent = name;
+  b.title = `Tool approval: ${name}. ${desc}`;
+  b.classList.toggle("auto", m !== "manual");
   renderModeMenu();
 }
 function renderModeMenu() {
   const menu = $("modeMenu");
   if (menu.hidden) return;
-  const cur = chat.mode === "auto" ? "auto" : "manual";
+  const cur = modeKey();
   menu.innerHTML = "";
   menu.appendChild(el("h4", null, "Tool approval"));
-  if (contOn()) { menu.appendChild(el("div", "mm-note", "Continuous Work is on in this workspace: every tool runs without asking. Turn it off in the workspace's settings to choose here.")); return; }
   for (const [v, ic, name, desc] of MODES) {
     const r = menu.appendChild(el("button", "mm-row" + (v === cur ? " on" : "")));
     r.type = "button";
@@ -935,7 +934,7 @@ function toggleMode(force) {
 async function setMode(m) {
   chat.mode = m;
   renderMode();
-  if (m === "auto" && pendingApproval) pendingApproval(true); // switching to Auto approves a waiting prompt
+  if (m !== "manual" && pendingApproval) pendingApproval(true); // switching to Auto (or Continuous Work) approves a waiting prompt
   if (chat.id) fetch(`/api/chats/${chat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: m }) }).catch(() => {});
 }
 $("modeBtn").onclick = (e) => { e.stopPropagation(); toggleMode(); };
@@ -1125,7 +1124,7 @@ const isLoaded = (key) => (chat.loaded || []).includes(key);
 const groupOn = (mode) => mode === "on";
 const mcpOn = (server) => groupOn(mcpMode(server), "mcp:" + server);
 const catOn = (cat) => groupOn(catMode(cat), "cat:" + cat);
-const contOn = () => !!curWs()?.continuous; // Continuous Work in this session's workspace
+const contOn = () => chat.mode === "continuous"; // the session's approval mode is Continuous Work
 function activeTools() {
   if (toolInfo.enabled === false) return [];
   const cw = contOn();
@@ -2349,8 +2348,6 @@ function wsDialog(w = null) {
   $("wsOk").textContent = w ? "Save" : "Create";
   $("wsName").value = w ? w.name : ""; $("wsDesc").value = w ? w.description : ""; $("wsMem").checked = w ? !!w.memory : true; // new workspaces: memory on
   $("wsErr").textContent = "";
-  $("wsCont").checked = !!w?.continuous; $("wsLimits").hidden = !$("wsCont").checked;
-  $("wsLimMin").value = w?.limitMin || ""; $("wsLimTok").value = w?.limitTokens ? Math.round(w.limitTokens / 1000) : "";
   const del = $("wsDel");
   del.hidden = !w || w.isDefault; del.classList.remove("armed"); del.textContent = "Delete workspace";
   del.onclick = async () => {
@@ -2367,8 +2364,7 @@ function wsDialog(w = null) {
   };
   $("wsForm").onsubmit = async (e) => {
     e.preventDefault();
-    const body = JSON.stringify({ name: $("wsName").value, description: $("wsDesc").value, memory: $("wsMem").checked,
-      continuous: $("wsCont").checked, limitMin: Number($("wsLimMin").value) || 0, limitTokens: (Number($("wsLimTok").value) || 0) * 1000 });
+    const body = JSON.stringify({ name: $("wsName").value, description: $("wsDesc").value, memory: $("wsMem").checked });
     const r = await fetch(w ? `/api/workspaces/${encodeURIComponent(w.id)}` : "/api/workspaces", { method: w ? "PATCH" : "POST", headers: { "Content-Type": "application/json" }, body });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { $("wsErr").textContent = j.error || r.statusText; return; }
@@ -2382,7 +2378,6 @@ function wsDialog(w = null) {
   $("wsName").focus();
 }
 $("wsCancel").onclick = () => ($("wsDialog").hidden = true);
-$("wsCont").onchange = () => ($("wsLimits").hidden = !$("wsCont").checked);
 $("wsDialog").addEventListener("mousedown", (e) => { if (e.target === $("wsDialog")) $("wsDialog").hidden = true; });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("wsDialog").hidden) $("wsDialog").hidden = true; });
 $("newWs").onclick = () => wsDialog();

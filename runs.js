@@ -77,7 +77,7 @@ const COMPLETE_SPEC = { type: "function", function: { name: "task_complete",
   parameters: { type: "object", properties: { summary: { type: "string", description: "What you did and the result, in a few sentences" } }, required: ["summary"] } } };
 const REPEAT_NOTE = "\n\n[Note from qqstudio, not the user: this is the same call with the same result 3 steps in a row. If you're waiting for a background command, use check_background with wait; otherwise try something different.]";
 
-module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, continuousWs = () => null, remoteOf = () => null, externalEngine = () => false, workspaceSessions = async () => [], nameOf = (m) => m }) {
+module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, remoteOf = () => null, externalEngine = () => false, workspaceSessions = async () => [], nameOf = (m) => m }) {
   const runs = new Map(); // chatId -> run
 
   // ---------- prompt cache ----------
@@ -1307,7 +1307,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     if (spec && spec.approval) {
       let mode = "manual";
       try { mode = (await readChat(run.parentRun ? run.parentRun.id : run.id)).mode || "manual"; } catch {} // a sub-agent follows its main session
-      if (mode !== "auto" && !run.cw) { // Continuous Work: every tool runs without asking
+      if (mode !== "auto" && mode !== "continuous" && !run.cw) { // Auto and Continuous Work: every tool runs without asking
         run.tool = { tc, status: "approval" };
         emit(run, { type: "tool", tc, status: "approval" });
         const ok = await new Promise((resolve) => (run.approval = { id: tc.id, resolve }));
@@ -1622,8 +1622,10 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     for (const g of Array.isArray(body.deferred) ? body.deferred : [])
       if (g && g.key && g.name && Array.isArray(g.tools) && g.tools.length)
         deferred.set(g.key, { key: String(g.key), name: String(g.name), note: String(g.note || ""), tools: g.tools.filter((t) => t?.function?.name) });
-    // Continuous Work: nobody may be there to answer, so no ask_user (a sub-agent follows its main session's workspace)
-    const cw = continuousWs(opts.parentRun ? opts.parentRun.id : id);
+    // Continuous Work (the session's approval mode; a sub-agent follows its main session): nobody may be there to answer, so
+    // no ask_user. Its limits per task come from Settings > Sessions.
+    const cw = opts.parentRun ? opts.parentRun.cw : (body.mode || chat.mode) === "continuous"
+      ? { limitMin: Number(getConfig().cwLimitMin) || 0, limitTokens: Number(getConfig().cwLimitTokens) || 0 } : null;
     if (cw) {
       const noAsk = (t) => t.function.name !== "ask_user";
       for (let i = tools.length - 1; i >= 0; i--) if (!noAsk(tools[i])) tools.splice(i, 1);
@@ -1787,7 +1789,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     deleted: (id) => { const r = runs.get(id); if (r) { r.deleted = true; stop(r); } },
     modeChanged: (id, mode) => {
       const r = runs.get(id);
-      if (mode !== "auto" || !r) return;
+      if ((mode !== "auto" && mode !== "continuous") || !r) return; // (Continuous Work itself starts with the next reply)
       if (r.approval) r.approval.resolve(true);
       for (const s of r.subs.values()) if (s.status === "running" && s.run?.approval) s.run?.approval.resolve(true); // sub-agents follow the main session
     },
