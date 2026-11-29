@@ -1124,7 +1124,7 @@ async function loLoad() {
 function loSummary(l) {
   if (l.remoteModel !== undefined) { // a connected engine's loadout
     const smp = Object.entries(l.sampling || {}).map(([k, v]) => `${k.replace(/_/g, "-")} ${v}`);
-    return [l.remoteModel, l.context ? `ctx ${Number(l.context).toLocaleString()}` : "", l.vision && "vision", smp.join(" ")].filter(Boolean).join(" · ");
+    return [l.remoteModel, l.context ? `ctx ${Number(l.context).toLocaleString()}` : "context size not set", l.vision && "vision", smp.join(" ")].filter(Boolean).join(" · ");
   }
   const parts = [l.model + (l.hfRepo || l.modelPath ? " · external" : "")];
   if (l.load?.["ctx-size"]) parts.push(`ctx ${Number(l.load["ctx-size"]).toLocaleString()}`);
@@ -1410,7 +1410,7 @@ async function loEditRemote(id, src) {
     fill(j.models || []);
     mr.help.textContent = j.ok ? `${(j.models || []).length} model${(j.models || []).length === 1 ? "" : "s"} listed by the endpoint. Pick one, or type a name it serves.` : `The endpoint didn't list its models (${j.error || "no answer"}): type the model name.`;
   }).catch(() => { mr.help.textContent = "The endpoint didn't answer: type the model name."; });
-  const ctxIn = txt(src.context || "", "blank = 131,072"); row(rows, "Context size", ctxIn, "The model's context window in tokens, as the provider states it. qqstudio compacts the conversation at 90% of it.");
+  const ctxIn = txt(src.context || "", "e.g. 32768"); row(rows, "Context size", ctxIn, "The context the endpoint runs this model with, in tokens: not the model's maximum (for Ollama, its Context length setting). qqstudio compacts the conversation at 90% of it.");
   const visIn = chk(src.vision); row(rows, "Vision", visIn, "The model reads pictures (images from tools and pasted ones are sent to it).");
   const exp = form.appendChild(el("details", "lo-expert"));
   exp.appendChild(el("summary", null, "Sampling"));

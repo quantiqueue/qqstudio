@@ -891,7 +891,10 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     const tb = run.think.budget, note = (run.think.message || "").trim();
     const budgetHit = !!(cur.reasoning && tb > 0 && (cur.reasoning.length / 3.6 >= tb * 0.9 || (note && cur.reasoning.trim().endsWith(note))));
     if (!retry && !failed) run.unreadable = 0;
-    return { content: cur.content, reasoning: cur.reasoning, toolCalls: looped || interrupted ? [] : toolCalls, usage, meta, failed, retry, thinkSecs, budgetHit, looped, interrupted, runaway, t0 };
+    // A connected endpoint that stopped at its length limit before the reply limit qqstudio sent: its context is full, and
+    // prompt + reply is about its real size (any OpenAI-style endpoint gives these counts)
+    const ctxFull = remoteOf(model) && finish === "length" && usage?.prompt && usage.completion != null && !(run.maxTokens && usage.completion >= run.maxTokens) ? usage.prompt + usage.completion : 0;
+    return { content: cur.content, reasoning: cur.reasoning, toolCalls: looped || interrupted ? [] : toolCalls, usage, meta, failed, retry, thinkSecs, budgetHit, looped, interrupted, runaway, t0, ctxFull };
   }
 
   // The instructions: the page's system prompt plus the compact list of tools on request (minus those with full details).
@@ -1479,6 +1482,16 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         run.messages.push(msg);
         emit(run, { type: "assistant", msg, tot: run.genDone });
         await save(run);
+        if (r.ctxFull && !run.stopped) { // the endpoint's context is full: compact to its real size and ask again
+          const was = run.nCtx || await nCtx(run.model);
+          if (was && r.ctxFull < was * 0.98) {
+            run.nCtx = r.ctxFull;
+            if (!run.ctxNoted) { run.ctxNoted = true; emit(run, { type: "notice", text: `This endpoint's context looks like about ${r.ctxFull.toLocaleString()} tokens, smaller than the loadout's ${was.toLocaleString()}. Set Context size in the loadout to match (Settings > Loadouts); until then qqstudio compacts to fit.` }); }
+            console.log(`[run] ${run.id} the endpoint's context is full at ${r.ctxFull} tokens (loadout: ${was}); compacting to fit`);
+          }
+          // A cut-off step without a tool call isn't the model ending its turn: compact (top of the loop) and ask again, twice at most
+          if (!r.toolCalls.length && (run.ctxRetries = (run.ctxRetries || 0) + 1) <= 2) continue;
+        } else run.ctxRetries = 0;
         if (r.runaway) {
           emit(run, { type: "notice", text: `The model repeated the same tool call (${r.runaway.name}) over and over, so qqstudio cut the step short and ran each call once.` });
           run.dropNote = `\n\n[qqstudio: this step repeated the same call to ${r.runaway.name}; ${r.runaway.dropped} identical call${r.runaway.dropped === 1 ? " was" : "s were"} dropped. Make each tool call once, with real arguments.]`;

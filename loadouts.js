@@ -312,9 +312,12 @@ function clean(input, prev = {}) {
     if (typeof input.remoteModel === "string") l.remoteModel = input.remoteModel.trim().slice(0, 200);
     if ("context" in input) {
       const c = String(input.context ?? "").trim();
-      if (c && !(/^\d+$/.test(c) && Number(c) >= 1024)) throw Object.assign(new Error("Context size must be a number of tokens (at least 1024), or blank"), { status: 400 });
+      if (c && !(/^\d+$/.test(c) && Number(c) >= 1024)) throw Object.assign(new Error("Context size must be a number of tokens (at least 1024)"), { status: 400 });
       if (c) l.context = Number(c); else delete l.context;
     }
+    // Required: only the endpoint knows the context it runs the model with (Ollama: its Context length setting), and a
+    // guess that's too big means no compaction while the endpoint silently drops the start of the prompt
+    if (!l.context) throw Object.assign(new Error("Set the context size: the context the endpoint runs this model with"), { status: 400 });
     delete l.extras; // the old per-loadout "Memory and titles" switch: memory is the workspace's setting
     if (!l.remoteModel) throw Object.assign(new Error("Pick or type the model name the endpoint serves"), { status: 400 });
     delete l.model; delete l.modelPath; delete l.hfRepo; l.load = {}; l.other = "";
