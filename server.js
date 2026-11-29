@@ -120,6 +120,31 @@ function netError(err) {
     DEPTH_ZERO_SELF_SIGNED_CERT: "the server's certificate is self-signed", UNABLE_TO_VERIFY_LEAF_SIGNATURE: "the server's certificate can't be verified" }[code];
   return say || (code ? `${err.message} (${code})` : err.cause?.message || err.message);
 }
+// What a connected engine's model list says about each model, when it says it (OpenRouter fills most of these; vLLM and
+// LM Studio some; plain lists none): read once when the engine is connected (or its URL changes), and again only on
+// the Models tab's refresh. Saved in engines/connected/<id>.json: {at, models: {<id>: {name, description, context,
+// vision, tools, price: {in, out} per million tokens}}}. The page links OpenRouter's models to their pages.
+const detailsFile = (id) => path.join(DATA.enginesDir, "connected", id.replace(/[^\w.-]/g, "_") + ".json");
+const remoteDetails = (id) => DATA.readJson(detailsFile(id), null);
+function modelDetails(list) {
+  const out = {}, num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+  for (const m of list) {
+    if (!m || typeof m !== "object" || !(m.id || m.name)) continue;
+    const d = {}, id = String(m.id || m.name);
+    if (typeof m.name === "string" && m.name && m.name !== id) d.name = m.name.slice(0, 120);
+    if (typeof m.description === "string" && m.description) d.description = m.description.slice(0, 600);
+    const ctx = num(m.context_length) || num(m.top_provider?.context_length) || num(m.max_model_len) || num(m.loaded_context_length) || num(m.max_context_length);
+    if (ctx) d.context = ctx;
+    const ins = m.architecture?.input_modalities;
+    if (Array.isArray(ins)) d.vision = ins.includes("image");
+    if (Array.isArray(m.supported_parameters)) d.tools = m.supported_parameters.includes("tools");
+    const p = m.pricing;
+    if (p && p.prompt != null && p.completion != null && Number.isFinite(Number(p.prompt)) && Number.isFinite(Number(p.completion)))
+      d.price = { in: +(Number(p.prompt) * 1e6).toFixed(4), out: +(Number(p.completion) * 1e6).toFixed(4) };
+    if (Object.keys(d).length) out[id] = d;
+  }
+  return out;
+}
 function checkRemote(e, fresh = false) {
   const c = remoteChecks.get(e.id);
   if (c && c.job) return c.job;
@@ -135,6 +160,9 @@ function checkRemote(e, fresh = false) {
       else {
         const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : Array.isArray(j) ? j : [];
         out = { ok: true, models: [...new Set(list.map((m) => (typeof m === "string" ? m : m && (m.id || m.name))).filter(Boolean))].sort((a, b) => a.localeCompare(b)) };
+        if (fresh || !remoteDetails(e.id)) { // saved once (connect, a new URL, the refresh icon); the 30 s check only says it answers
+          try { fs.mkdirSync(path.dirname(detailsFile(e.id)), { recursive: true }); DATA.writeJson(detailsFile(e.id), { at: Date.now(), models: modelDetails(list) }); } catch {}
+        }
       }
     } catch (err) { out = { ok: false, error: netError(err), models: [] }; }
     const done = { ...out, at: Date.now() };
@@ -649,7 +677,12 @@ async function handleEngines(req, res) {
     }
     if (a && b === "models" && req.method === "GET" && llama.byId(a).type === "openai") { // the names a connected engine serves
       const c = await checkRemote(llama.byId(a), new URL(req.url, "http://x").searchParams.has("fresh"));
-      return sendJson(res, 200, { ok: c.ok, models: c.models || [], error: c.error || null });
+      const d = remoteDetails(a);
+      return sendJson(res, 200, { ok: c.ok, models: c.models || [], error: c.error || null, details: d?.models || {}, detailsAt: d?.at || null });
+    }
+    if (a && b === "models" && c === "refresh" && req.method === "POST" && llama.byId(a).type === "openai") { // the refresh icon: the list and its details again
+      const r = await checkRemote(llama.byId(a), true), d = remoteDetails(a);
+      return sendJson(res, 200, { ok: r.ok, models: r.models || [], error: r.error || null, details: d?.models || {}, detailsAt: d?.at || null });
     }
     if (a && b === "catalog" && req.method === "GET") return sendJson(res, 200, await llama.strataCatalog(a, new URL(req.url, "http://x").searchParams.has("fresh")));
     if (a && !b) {
@@ -660,7 +693,7 @@ async function handleEngines(req, res) {
         remoteChecks.delete(a); await checkRemote(e, true);
         return sendJson(res, 200, { engine: { ...e, remote: remoteView(e) } });
       }
-      if (req.method === "DELETE") { if (llama.current().engine === a) await unloadLoadout(null); await llama.remove(a); keys.remove(a); remoteChecks.delete(a); return sendJson(res, 200, { ok: true }); }
+      if (req.method === "DELETE") { if (llama.current().engine === a) await unloadLoadout(null); await llama.remove(a); keys.remove(a); remoteChecks.delete(a); try { fs.unlinkSync(detailsFile(a)); } catch {} return sendJson(res, 200, { ok: true }); }
     }
     sendJson(res, 405, { error: "Method not allowed" });
   } catch (e) {

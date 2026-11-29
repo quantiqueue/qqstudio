@@ -712,7 +712,14 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         await sleep(wait);
         if (run.stopped || run.abort.signal.aborted) throw new Error("stopped");
       }
-      if (!r.ok) { const t = await r.text(); let msg = t; try { const j = JSON.parse(t); msg = j.error?.message || j.error || t; } catch {} throw new Error((remoteOf(model) ? `The endpoint answered HTTP ${r.status}: ` : "") + (msg || r.statusText)); }
+      if (!r.ok) {
+        const t = await r.text(); let msg = t;
+        try { // a router passes on its provider's own words (OpenRouter: error.metadata.raw, provider_name): they say why
+          const j = JSON.parse(t), m = j.error?.metadata || {}, raw = typeof m.raw === "string" ? m.raw : m.raw ? JSON.stringify(m.raw) : "";
+          msg = (typeof j.error === "string" ? j.error : j.error?.message || t) + (raw ? ` (${m.provider_name ? m.provider_name + ": " : ""}${raw.slice(0, 400)})` : "");
+        } catch {}
+        throw new Error((remoteOf(model) ? `The endpoint answered HTTP ${r.status}: ` : "") + (msg || r.statusText));
+      }
       // Strata holds back a tool call's text (with Inkling even its name) and releases it whole at the end, and its prompt
       // progress stops before the prompt is fully read: the stream says nothing for minutes. When it has been quiet for a
       // second, its /metrics "live" block gives the real state and count: the step shows "Generating" and Strata's own

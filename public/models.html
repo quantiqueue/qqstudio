@@ -127,6 +127,18 @@
   .loaded .dot { background:var(--green); box-shadow:0 0 6px var(--green); }
   .loading .dot { background:var(--amber); animation:pulse 1s infinite; }
   .failed .dot { background:var(--red); }
+  .prov-sub { display:flex; align-items:center; gap:6px; }
+  .prov-sub .ref-btn { display:inline-flex; align-items:center; justify-content:center; width:22px; height:22px; padding:0; border:none; border-radius:6px; background:none; color:var(--muted); cursor:pointer; flex:none; }
+  .prov-sub .ref-btn:hover:not(:disabled) { color:var(--text); background:var(--glass-hover, rgba(255,255,255,.07)); }
+  .prov-sub .ref-btn:disabled { cursor:default; }
+  .prov-sub .ref-btn.spin svg { animation:spin 1s linear infinite; }
+  .prov-sub .ref-btn svg { width:14px; height:14px; }
+  .prov-filter { display:flex; align-items:center; gap:14px; margin:0 0 10px; flex-wrap:wrap; }
+  .prov-filter input[type=search] { flex:1 1 220px; max-width:320px; }
+  .prov-chk { display:flex; align-items:center; gap:6px; font-size:13px; color:var(--text); cursor:pointer; }
+  .prov-count { font-size:12px; margin-left:auto; }
+  .prov-link { color:var(--text); text-decoration:none; } .prov-link:hover { text-decoration:underline; }
+  .row.prov-more a { color:var(--accent); cursor:pointer; font-size:13px; } .row.prov-more a:hover { text-decoration:underline; }
   .connected .dot { background:var(--green); box-shadow:0 0 6px var(--green); }
   @keyframes pulse { 50% { opacity:.3; } }
   .name { flex:1; min-width:0; }
@@ -677,39 +689,118 @@ async function refresh() {
   provLoad();
 }
 
-// Connected engines on the Models tab: each one's models as its endpoint lists them (the server's 30 s check),
-// the loadouts that use each, and Create Loadout. An engine that lists none, or doesn't answer, says so.
-const provData = new Map(); // engine id -> {ok, models, error}
+// Connected engines on the Models tab: each one's models as its endpoint lists them, with what the list says about each
+// (context, pictures, tools, price: saved when the engine was connected; the ↻ icon reads them again), the loadouts that
+// use each, and Create Loadout. Past 10 models a filter appears; the list then shows the models loadouts use and the
+// first 10 others until you filter or press Show all. An engine that lists none, or doesn't answer, says so.
+const provData = new Map(); // engine id -> {ok, models, error, details, detailsAt}
+const provUi = new Map(); // engine id -> {q, tools, free, all}: the filter's state, kept across the page's redraws
+const provBusy = new Set(); // engines being refreshed
+let provSig = "";
+// The list (with its details, a few hundred KB for OpenRouter) is fetched once per engine, and again only when the
+// engine's state on the Engines poll changes (it answers again, its model count changed) or on the refresh icon.
+const provKey = new Map(); // engine id -> the state it was fetched in
 async function provLoad() {
   const engs = (loMeta?.engines || []).filter((e) => e.type === "openai");
-  for (const id of [...provData.keys()]) if (!engs.some((e) => e.id === id)) provData.delete(id);
-  await Promise.all(engs.map((e) => fetch(`/api/engines/${encodeURIComponent(e.id)}/models`).then((r) => r.json())
-    .then((j) => provData.set(e.id, j), () => provData.set(e.id, { ok: false, error: "qqstudio didn't answer", models: [] }))));
+  for (const id of [...provData.keys()]) if (!engs.some((e) => e.id === id)) { provData.delete(id); provKey.delete(id); }
+  const keyOf = (e) => { const r = engData?.engines?.find((x) => x.id === e.id)?.remote; return JSON.stringify(r ? [r.connected, r.error, r.modelCount] : null); };
+  const due = engs.filter((e) => !provData.has(e.id) || provKey.get(e.id) !== keyOf(e));
+  await Promise.all(due.map((e) => { provKey.set(e.id, keyOf(e)); return fetch(`/api/engines/${encodeURIComponent(e.id)}/models`).then((r) => r.json())
+    .then((j) => provData.set(e.id, j), () => provData.set(e.id, { ok: false, error: "qqstudio didn't answer", models: [] })); }));
   provRender();
 }
+async function provRefresh(id) {
+  if (provBusy.has(id)) return;
+  provBusy.add(id); provRender();
+  try { const r = await fetch(`/api/engines/${encodeURIComponent(id)}/models/refresh`, { method: "POST" }); provData.set(id, await r.json()); }
+  catch { $("status").textContent = "The refresh didn't answer"; }
+  provBusy.delete(id); provRender();
+}
+const fmtCtx = (n) => (n >= 1e6 ? +(n / 1e6).toFixed(1) + "M" : n >= 1000 ? Math.round(n / 1000) + "K" : String(n));
+const fmtPrice = (v) => "$" + (v >= 1 ? v.toFixed(2) : v >= 0.01 ? v.toFixed(3) : v.toFixed(4)).replace(/0+$/, "").replace(/\.$/, "");
+// The redraw happens only when something it shows changed, so typing in a filter isn't interrupted.
 function provRender() {
+  const engs = (loMeta?.engines || []).filter((x) => x.type === "openai");
+  const conn = loList.filter((l) => l.remoteModel !== undefined).map((l) => [l.id, l.name, l.engine, l.remoteModel]);
+  const sig = JSON.stringify([engs.map((e) => [e.id, e.name, engData?.engines?.find((x) => x.id === e.id)?.url]), engs.map((e) => { const j = provData.get(e.id); return j && [j.ok, j.error, (j.models || []).length, j.detailsAt]; }), conn, [...provBusy]]);
+  if (sig === provSig) return;
+  provSig = sig;
   const box = $("provList"); box.innerHTML = "";
-  for (const e of (loMeta?.engines || []).filter((x) => x.type === "openai")) {
-    const j = provData.get(e.id), url = engData?.engines?.find((x) => x.id === e.id)?.url, n = j?.models?.length || 0;
+  for (const e of engs) {
+    const j = provData.get(e.id), url = engData?.engines?.find((x) => x.id === e.id)?.url || "", n = j?.models?.length || 0;
+    const st = provUi.get(e.id) || { q: "", tools: false, free: false, all: false }; provUi.set(e.id, st);
     box.appendChild(el("h3", "eng-h", e.name));
-    box.appendChild(el("div", "eng-sub", ["Connected engine", url, !j ? "checking…" : j.ok ? `${n} model${n === 1 ? "" : "s"}` : "unreachable"].filter(Boolean).join(" · ")));
-    const list = box.appendChild(el("div", "list"));
-    if (!j) { list.appendChild(el("div", "empty", "Checking the engine…")); continue; }
-    if (!j.ok) { list.appendChild(el("div", "empty", `Unreachable: ${j.error || "no answer"}`)); continue; }
-    if (!n) { list.appendChild(el("div", "empty", "No models available from this engine.")); continue; }
-    for (const name of j.models) {
-      const row = list.appendChild(el("div", "row connected"));
-      row.appendChild(el("span", "dot"));
-      const nm = row.appendChild(el("div", "name"));
-      nm.appendChild(el("div", "idrow")).appendChild(el("div", "id", name)).title = name;
-      const mkRow = nm.appendChild(el("div", "used-by")), ub = nm.appendChild(el("div", "used-by"));
-      const uses = loList.filter((l) => l.engine === e.id && l.remoteModel === name);
-      if (!uses.length) ub.textContent = "No loadout yet";
-      else { ub.appendChild(document.createTextNode("Loadouts: ")); uses.forEach((l, k) => { if (k) ub.appendChild(document.createTextNode(", ")); const a = ub.appendChild(el("a", null, l.name)); a.onclick = () => { location.hash = "#loadouts"; loEditOpen(l.id); }; }); }
-      const mk = mkRow.appendChild(el("a", "mk", "Create Loadout"));
-      mk.title = "Create a loadout for this model on " + e.name;
-      mk.onclick = () => { location.hash = "#loadouts"; loEditOpen("new", { engine: e.id, remoteModel: name, name }); };
+    const sub = box.appendChild(el("div", "eng-sub prov-sub"));
+    sub.appendChild(document.createTextNode(["Connected engine", url, !j ? "checking…" : j.ok ? `${n} model${n === 1 ? "" : "s"}` : "unreachable"].filter(Boolean).join(" · ")));
+    const busy = provBusy.has(e.id);
+    const rf = sub.appendChild(el("button", "ref-btn" + (busy ? " spin" : "")));
+    rf.type = "button"; rf.disabled = busy;
+    rf.title = rf.ariaLabel = busy ? "Refreshing…" : "Read the model list and its details again" + (j?.detailsAt ? ` (last read ${engAgo(j.detailsAt)})` : "");
+    rf.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3.2h-3.2"/></svg>';
+    rf.onclick = () => provRefresh(e.id);
+    if (!j) { box.appendChild(el("div", "list")).appendChild(el("div", "empty", "Checking the engine…")); continue; }
+    if (!j.ok) { box.appendChild(el("div", "list")).appendChild(el("div", "empty", `Unreachable: ${j.error || "no answer"}`)); continue; }
+    if (!n) { box.appendChild(el("div", "list")).appendChild(el("div", "empty", "No models available from this engine.")); continue; }
+    const det = j.details || {}, vals = Object.values(det);
+    let count = null;
+    if (n > 10) { // the filter: text, and the checks this list has data for
+      const f = box.appendChild(el("div", "prov-filter"));
+      const q = f.appendChild(el("input")); q.type = "search"; q.placeholder = "Filter models"; q.value = st.q; q.spellcheck = false;
+      q.oninput = () => { st.q = q.value; rows(); };
+      const chk = (label, key, title) => {
+        const l = f.appendChild(el("label", "prov-chk")); l.title = title;
+        const c = l.appendChild(el("input")); c.type = "checkbox"; c.checked = st[key];
+        c.onchange = () => { st[key] = c.checked; rows(); };
+        l.appendChild(document.createTextNode(label));
+      };
+      if (vals.some((d) => d.tools !== undefined)) chk("Supports tools", "tools", "Only models that take tools (qqstudio's agent needs them; others can only chat)");
+      if (vals.some((d) => d.price)) chk("Free only", "free", "Only models that cost nothing");
+      count = f.appendChild(el("span", "muted prov-count"));
     }
+    const list = box.appendChild(el("div", "list"));
+    const orLink = /(^|\.)openrouter\.ai$/i.test((() => { try { return new URL(url).hostname; } catch { return ""; } })());
+    const rows = () => {
+      list.innerHTML = "";
+      const q = st.q.trim().toLowerCase(), filtering = !!(q || st.tools || st.free);
+      const used = new Set(loList.filter((l) => l.engine === e.id).map((l) => l.remoteModel));
+      const match = j.models.filter((m) => { const d = det[m] || {};
+        return (!q || m.toLowerCase().includes(q) || (d.name || "").toLowerCase().includes(q)) && (!st.tools || d.tools === true) && (!st.free || (d.price && !d.price.in && !d.price.out)); });
+      let shown = match;
+      if (!filtering && !st.all && match.length > 10) { const rest = match.filter((m) => !used.has(m)); shown = [...match.filter((m) => used.has(m)), ...rest.slice(0, 10)]; }
+      if (count) count.textContent = filtering ? `${match.length} of ${n}` : "";
+      if (!match.length) list.appendChild(el("div", "empty", "No models match."));
+      for (const name of shown) {
+        const d = det[name] || {};
+        const row = list.appendChild(el("div", "row connected"));
+        if (d.description) row.title = d.description;
+        row.appendChild(el("span", "dot"));
+        const nm = row.appendChild(el("div", "name"));
+        const idRow = nm.appendChild(el("div", "idrow"));
+        if (orLink) { const a = idRow.appendChild(el("a", "id prov-link", d.name || name)); a.href = "https://openrouter.ai/" + name; a.target = "_blank"; a.rel = "noopener"; a.title = "Open its page on OpenRouter"; }
+        else idRow.appendChild(el("div", "id", d.name || name)).title = name;
+        if (d.context) idRow.appendChild(el("span", "tag", fmtCtx(d.context) + " ctx")).title = `Context: ${d.context.toLocaleString()} tokens, as the list states it`;
+        if (d.vision) idRow.appendChild(el("span", "tag vis", "vision")).title = "Reads pictures";
+        if (d.tools === true) idRow.appendChild(el("span", "tag ok", "tools")).title = "Takes tools";
+        else if (d.tools === false) idRow.appendChild(el("span", "tag", "no tools")).title = "Doesn't take tools: it can only chat in qqstudio";
+        if (d.price) idRow.appendChild(el("span", "tag" + (!d.price.in && !d.price.out ? " ok" : ""), !d.price.in && !d.price.out ? "free" : `${fmtPrice(d.price.in)} / ${fmtPrice(d.price.out)}`)).title = !d.price.in && !d.price.out ? "Costs nothing" : "Per million tokens: in / out";
+        if (d.name) nm.appendChild(el("div", "sub", name));
+        const mkRow = nm.appendChild(el("div", "used-by")), ub = nm.appendChild(el("div", "used-by"));
+        const uses = loList.filter((l) => l.engine === e.id && l.remoteModel === name);
+        if (!uses.length) ub.textContent = "No loadout yet";
+        else { ub.appendChild(document.createTextNode("Loadouts: ")); uses.forEach((l, k) => { if (k) ub.appendChild(document.createTextNode(", ")); const a = ub.appendChild(el("a", null, l.name)); a.onclick = () => { location.hash = "#loadouts"; loEditOpen(l.id); }; }); }
+        const mk = mkRow.appendChild(el("a", "mk", "Create Loadout"));
+        mk.title = "Create a loadout for this model on " + e.name;
+        mk.onclick = () => { location.hash = "#loadouts"; loEditOpen("new", { engine: e.id, remoteModel: name, name: d.name || name, ...(d.context ? { context: d.context } : {}), ...(d.vision !== undefined ? { vision: d.vision } : {}) }); };
+      }
+      if (shown.length < match.length) {
+        const more = list.appendChild(el("div", "row prov-more")); const a = more.appendChild(el("a", null, `Show all (${match.length})`));
+        a.onclick = () => { st.all = true; rows(); };
+      } else if (st.all && !filtering && match.length > 10) {
+        const more = list.appendChild(el("div", "row prov-more")); const a = more.appendChild(el("a", null, "Show fewer"));
+        a.onclick = () => { st.all = false; rows(); };
+      }
+    };
+    rows();
   }
 }
 
@@ -1414,22 +1505,38 @@ async function loEditRemote(id, src) {
   const modelSel = el("select"); const typed = txt(src.remoteModel || "", "the model name the endpoint expects");
   const mr = row(rows, "Model", modelSel, "checking the endpoint's models…");
   mr.row.querySelector(".lo-in").insertBefore(typed, mr.help);
+  // Past 10 models a filter box above the picker narrows it (names containing the text). Picking a model fills Context
+  // size and Vision from what the endpoint's list says about it, unless you typed your own.
+  const flt = txt("", "Filter models"); flt.type = "search"; flt.style.display = "none"; flt.style.marginBottom = "6px";
+  mr.row.querySelector(".lo-in").insertBefore(flt, mr.row.querySelector(".lo-in").firstChild);
+  let allNames = [], det = {}, autoCtx = id === "new" && src.context ? String(src.context) : "", picked = src.remoteModel || ""; // autoCtx: a value that came from the list (Create Loadout), so another pick may replace it
   const fill = (names) => {
     modelSel.innerHTML = "";
     for (const n of names) { const o = modelSel.appendChild(el("option", null, n)); o.value = n; }
     modelSel.appendChild(el("option", null, "Type a name…")).value = TYPE;
-    const cur = src.remoteModel || "";
-    modelSel.value = cur && names.includes(cur) ? cur : cur || !names.length ? TYPE : names[0];
+    modelSel.value = picked && names.includes(picked) ? picked : (picked && !allNames.includes(picked)) || !names.length ? TYPE : names[0];
     typed.style.display = modelSel.value === TYPE ? "" : "none";
   };
   fill([]);
-  modelSel.onchange = () => { typed.style.display = modelSel.value === TYPE ? "" : "none"; if (modelSel.value === TYPE) typed.focus(); };
+  const apply = (m, newOne) => {
+    const d = det[m]; if (!d) return;
+    if (d.context && (!ctxIn.value.trim() || ctxIn.value === autoCtx)) ctxIn.value = autoCtx = String(d.context);
+    if (d.vision !== undefined && newOne) visIn.checked = d.vision;
+  };
+  modelSel.onchange = () => {
+    typed.style.display = modelSel.value === TYPE ? "" : "none"; if (modelSel.value === TYPE) typed.focus();
+    else { picked = modelSel.value; apply(picked, true); }
+  };
+  flt.oninput = () => { const q = flt.value.trim().toLowerCase(); fill(q ? allNames.filter((n) => n.toLowerCase().includes(q) || (det[n]?.name || "").toLowerCase().includes(q)) : allNames); if (modelSel.value !== TYPE && modelSel.value !== picked) { picked = modelSel.value; apply(picked, true); } };
   fetch(`/api/engines/${encodeURIComponent(src.engine)}/models`).then((r) => r.json()).then((j) => {
-    fill(j.models || []);
-    mr.help.textContent = j.ok ? `${(j.models || []).length} model${(j.models || []).length === 1 ? "" : "s"} listed by the endpoint. Pick one, or type a name it serves.` : `The endpoint didn't list its models (${j.error || "no answer"}): type the model name.`;
+    allNames = j.models || []; det = j.details || {};
+    fill(allNames);
+    flt.style.display = allNames.length > 10 ? "" : "none";
+    if (id === "new" && modelSel.value !== TYPE) { picked = modelSel.value; apply(picked, !("vision" in src)); }
+    mr.help.textContent = j.ok ? `${allNames.length} model${allNames.length === 1 ? "" : "s"} listed by the endpoint. Pick one, or type a name it serves.` : `The endpoint didn't list its models (${j.error || "no answer"}): type the model name.`;
   }).catch(() => { mr.help.textContent = "The endpoint didn't answer: type the model name."; });
-  const ctxIn = txt(src.context || "", "e.g. 32768"); row(rows, "Context size", ctxIn, "The context the endpoint runs this model with, in tokens: not the model's maximum (for Ollama, its Context length setting). qqstudio compacts the conversation at 90% of it.");
-  const visIn = chk(src.vision); row(rows, "Vision", visIn, "The model reads pictures (images from tools and pasted ones are sent to it).");
+  const ctxIn = txt(src.context || "", "e.g. 32768"); row(rows, "Context size", ctxIn, "The context the endpoint runs this model with, in tokens: not the model's maximum (for Ollama, its Context length setting). Filled in from the endpoint's list when it says. qqstudio compacts the conversation at 90% of it.");
+  const visIn = chk(id === "new" && !("vision" in src) ? false : src.vision); row(rows, "Vision", visIn, "The model reads pictures (images from tools and pasted ones are sent to it).");
   const exp = form.appendChild(el("details", "lo-expert"));
   exp.appendChild(el("summary", null, "Sampling"));
   const er = exp.appendChild(el("div", "lo-rows"));
