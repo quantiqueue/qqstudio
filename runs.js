@@ -69,7 +69,15 @@ function answerText(qs, a) {
 const AGENT_TOOLS = new Set(["run_agent", "message_agent", "stop_agent", "check_agent"]);
 const stripUi = (m) => Object.fromEntries(Object.entries(m).filter(([k]) => !k.startsWith("_")));
 
-module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, externalEngine = () => false, workspaceSessions = async () => [] }) {
+// Continuous Work (a workspace setting): the user may not be watching. Fixed text, so the prompt's top doesn't change
+// between messages. It must not say "you are alone": messages from the user still come, and they take priority.
+const CW_PROMPT = "\n\nContinuous Work is on in this workspace: the user may not be watching. Don't stop to ask questions or to wait for confirmation; keep working until the task is done. Before you finish, check the result where you can (run it, run its tests). When the task is done, call task_complete with a short summary. Messages from the user can still arrive while you work: they take priority over the original task.";
+const COMPLETE_SPEC = { type: "function", function: { name: "task_complete",
+  description: "Call this when the whole task is done (and checked), with a short summary for the user. Don't call it to report progress or to ask something: keep working instead.",
+  parameters: { type: "object", properties: { summary: { type: "string", description: "What you did and the result, in a few sentences" } }, required: ["summary"] } } };
+const REPEAT_NOTE = "\n\n[Note from qqstudio, not the user: this is the same call with the same result 3 steps in a row. If you're waiting for a background command, use check_background with wait; otherwise try something different.]";
+
+module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, remoteOf = () => null, externalEngine = () => false, workspaceSessions = async () => [], nameOf = (m) => m }) {
   const runs = new Map(); // chatId -> run
 
   // ---------- prompt cache ----------
@@ -83,6 +91,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     const busy = new Set([...runs.values()].filter((r) => r !== run && r.slot !== undefined).map((r) => r.slot));
     if (avoid !== null) busy.add(avoid);
     let s = avoid === null ? slotOf.get(run.id) : undefined;
+    if (avoid === null && process.env.QQSTUDIO_SLOT === "last") s = n - 1; // qqstudio run on the user's loadout: a slot the page's sessions use least
     if (s === undefined || s >= n || busy.has(s)) {
       const owned = new Set([...slotOf].filter(([c]) => c !== run.id).map(([, x]) => x));
       const free = [...Array(n).keys()].filter((x) => !busy.has(x));
@@ -140,8 +149,10 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
   async function modelMessages(run) {
     const all = run.messages;
     run = { ...run, messages: all.slice(lastSummary(all)) }; // compacted turns are replaced by their summary
+    const think = !!remoteOf(run.model); // a connected endpoint gets each earlier step's thinking back (see thinkRefused)
     const plain = run.messages.map((m) => {
       const base = stripUi(m);
+      if (think && m.role === "assistant" && m._reasoning) base.reasoning = m._reasoning;
       const note = m.role === "user" && [pathNote(m._images), filesNote(m._files)].filter(Boolean).join("\n");
       return note ? { ...base, content: (typeof base.content === "string" && base.content ? base.content + "\n\n" : "") + note } : base;
     });
@@ -251,7 +262,56 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
   }
   // The request as the engine gets it: `model` is the loadout id (llama-server's --alias), or left out where engineModel says
   // so (Strata serves one model per launch and refuses a name that looks like one of its IDs but isn't the loaded one, #6621).
-  const wire = (b) => { const n = engineModel(b.model); if (n === b.model) return b; const { model, ...rest } = b; return n ? { ...rest, model: n } : rest; };
+  const wire = (b) => {
+    const rm = remoteOf(b.model), n = engineModel(b.model);
+    let out = b;
+    if (b.tools && noTools.has(toolsKey(b.model))) { const { tools, tool_choice, ...rest } = b; out = rest; } // a model that refused tools
+    if (thinkOff.has(b.model) && out.messages?.some((m) => m.reasoning)) out = { ...out, messages: out.messages.map(({ reasoning, ...m }) => m) };
+    if (n !== b.model) { const { model, ...rest } = out; out = n ? { ...rest, model: n } : rest; }
+    return rm ? forRemote(out) : out;
+  };
+  // An OpenAI-compatible endpoint (engine type "openai") gets only standard fields: llama.cpp's extras are dropped (routers
+  // may refuse unknown fields), the effort goes top-level as reasoning_effort, and the stream ends with a usage chunk.
+  function forRemote(b) {
+    const { id_slot, cache_prompt, return_progress, chat_template_kwargs, reasoning_budget_tokens, thinking_budget_tokens, reasoning_budget_message, timings_per_token, n_predict, ...rest } = b;
+    for (const k of Object.keys(rest)) if (k.startsWith("_")) delete rest[k];
+    const eff = chat_template_kwargs && chat_template_kwargs.reasoning_effort; // "Off" (enable_thinking false) sends no effort: not every provider takes "none"
+    if (eff && rest.reasoning_effort === undefined) rest.reasoning_effort = eff;
+    if (rest.stream) rest.stream_options = { include_usage: true, ...(rest.stream_options || {}) };
+    if (rest.max_tokens == null) delete rest.max_tokens;
+    return rest;
+  }
+  // Models the engine said can't take tools (Ollama: "<model> does not support tools", HTTP 400): their requests go without
+  // tools from then on (until qqstudio restarts), and the model answers as a plain chat. Keyed by loadout and the model it sends.
+  const noTools = new Set();
+  const toolsKey = (model) => model + "\u0000" + (remoteOf(model)?.model || "");
+  const TOOLS_REFUSED = /does not support tools|tools? (?:are|is) not supported|does not support (?:function|tool)[ _-]?call/i;
+  // r: a refused request (not yet read). True when it refused because of tools; then the caller sends it again (wire drops them).
+  const refusedTools = async (model, body, r) => {
+    if (r.ok || r.status !== 400 || !body.tools || noTools.has(toolsKey(model))) return false;
+    const t = await r.clone().text().catch(() => "");
+    if (!TOOLS_REFUSED.test(t)) return false;
+    noTools.add(toolsKey(model));
+    console.log(`[run] ${model}: the model doesn't support tools; sending its requests without them`);
+    return true;
+  };
+  // The instructions for a model that can't take tools: the page's prompt built with no tools (it describes none, so the
+  // model isn't shown tools it can't call) plus the workspace memory. Otherwise the session's own.
+  const sysFor = (run) => (noTools.has(toolsKey(run.model)) && run.plainSystem ? run.plainSystem + (run.memWs ? memory.section(run.memSnap) : "") : run.system);
+  // Earlier thinking goes back to a connected endpoint as each assistant message's "reasoning" (what Ollama reads; Qwen3.5
+  // there needs it: without it the model often never closes its thinking, and the answer lands inside it or is lost). An
+  // endpoint that refuses the field (HTTP 400 naming it) is asked again without it, from then on (until qqstudio restarts).
+  const thinkOff = new Set();
+  const thinkRefused = async (model, body, r) => {
+    if (r.ok || r.status !== 400 || thinkOff.has(model) || !body.messages?.some((m) => m.reasoning)) return false;
+    const t = await r.clone().text().catch(() => "");
+    if (!/reasoning/i.test(t)) return false;
+    thinkOff.add(model);
+    console.log(`[run] ${model}: the endpoint refused earlier thinking in messages; sending it without`);
+    return true;
+  };
+  const chatUrl = (model) => remoteOf(model)?.chat || `${llama.url()}/v1/chat/completions`;
+  const reqHeaders = (model) => { const rm = remoteOf(model); return { "Content-Type": "application/json", ...(rm && rm.key ? { Authorization: "Bearer " + rm.key } : {}) }; };
   const noRender = new Set(); // engines (by command line) that answered /apply-template with 404
   async function answerFirst(b, signal, thinkCap = 0, thinkStop = []) {
     if (b.messages.some((m) => Array.isArray(m.content) && m.content.some((x) => x && x.type && !/^(input_)?text$/.test(x.type)))) return null;
@@ -298,7 +358,8 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         if (out) return out;
       }
     }
-    const r = await fetch(`${llama.url()}/v1/chat/completions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(wire({ ...body, stream: true })), signal });
+    let r = await fetch(chatUrl(body.model), { method: "POST", headers: reqHeaders(body.model), body: JSON.stringify(wire({ ...body, stream: true })), signal });
+    if (await refusedTools(body.model, body, r)) r = await fetch(chatUrl(body.model), { method: "POST", headers: reqHeaders(body.model), body: JSON.stringify(wire({ ...body, stream: true })), signal });
     if (!r.ok) { const t = await r.text().catch(() => ""); let m = t; try { const j = JSON.parse(t); m = j.error?.message || j.error || t; } catch {} throw new Error(m || r.statusText); }
     const dec = new TextDecoder(), calls = [];
     let buf = "", text = "", thought = "", ended = false;
@@ -315,6 +376,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
           if (j.choices?.[0]?.finish_reason) ended = true;
           const d = j.choices?.[0]?.delta;
+          if (d && d.reasoning && !d.reasoning_content) d.reasoning_content = d.reasoning; // some endpoints name it "reasoning"
           if (d?.content) text += d.content;
           if (d?.reasoning_content) thought += d.reasoning_content;
           for (const tc of d?.tool_calls || []) {
@@ -348,7 +410,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     let title = ""; try { title = (await readChat(run.id)).title || ""; } catch {}
     const here = `"${title.slice(0, 60) || "Untitled"}" (${run.id})`;
     const body = { model: run.model, ...samplingFor(run.model), ...(await memoryThink(run)), temperature: 0.2, max_tokens: 2000,
-      messages: [{ role: "system", content: run.system }, ...msgs, { role: "user", content: memory.UPDATE_PROMPT(cur, memory.tokens(cur), cap, here) + (wantTitle ? memory.TITLE_ASK : "") }] };
+      messages: [{ role: "system", content: sysFor(run) }, ...msgs, { role: "user", content: memory.UPDATE_PROMPT(cur, memory.tokens(cur), cap, here) + (wantTitle ? memory.TITLE_ASK : "") }] };
     if (run.tools.length) body.tools = run.tools; // the same tool list as the session's requests (it's part of the prompt)
     const slot = slotOf.get(run.id);
     if (slot !== undefined) body.id_slot = slot;
@@ -577,7 +639,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     const add = [...run.used].filter((n) => run.lazy.has(n) && !run.promoted.has(n));
     for (const n of add) run.promoted.add(n);
     for (const n of run.lazy.keys()) run.listed.add(n);
-    if (run.memWs) { run.memSnap = memory.text(run.memWs); run.baseSystem = run.pageSystem + memory.section(run.memSnap); } // a fresh snapshot of the memory
+    if (run.memWs) { run.memSnap = memory.text(run.memWs); run.baseSystem = run.pageSystem + (run.cw && !run.parentRun ? CW_PROMPT : "") + memory.section(run.memSnap); } // a fresh snapshot of the memory
     setTools(run);
     setSystem(run);
     if (add.length) console.log(`[run] ${run.id} full details for ${add.length} tools on request: ${add.join(", ")}`);
@@ -625,7 +687,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
       await syncAgentSpec(run).catch(() => {}); // run_agent's description says how many run at once
       sent = true;
       const body = {
-        model, messages: [{ role: "system", content: run.system }, ...(await modelMessages(run))],
+        model, messages: [{ role: "system", content: sysFor(run) }, ...(await modelMessages(run))],
         return_progress: true, stream_options: { include_usage: true }, ...samplingFor(model),
         ...(run.think.body?.chat_template_kwargs?.enable_thinking === false ? offEffort(run.think.body, await effortOnly(model)) : run.think.body), stream: true,
         max_tokens: run.maxTokens,
@@ -634,10 +696,30 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
       if (run.slot === undefined) run.slot = await pickSlot(run);
       if (run.slot !== undefined) body.id_slot = run.slot;
       changed = promptChange(run, body);
-      const r = await fetch(`${llama.url()}/v1/chat/completions`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(wire(body)), signal: run.abort.signal,
-      });
-      if (!r.ok) { const t = await r.text(); let msg = t; try { const j = JSON.parse(t); msg = j.error?.message || j.error || t; } catch {} throw new Error(msg || r.statusText); }
+      let r;
+      for (let tries = 0; ; tries++) { // a hosted endpoint: rate limits and server errors are retried a few times
+        const remote = !!remoteOf(model);
+        try {
+          r = await fetch(chatUrl(model), { method: "POST", headers: reqHeaders(model), body: JSON.stringify(wire(body)), signal: run.abort.signal });
+        } catch (e) { if (!remote || tries >= 3 || run.abort.signal.aborted) throw e; r = null; }
+        if (r && await refusedTools(model, body, r)) { await r.text().catch(() => {}); body.messages[0] = { role: "system", content: sysFor(run) }; tries--; continue; } // again, without tools
+        if (r && await thinkRefused(model, body, r)) { await r.text().catch(() => {}); tries--; continue; } // again, without earlier thinking
+        if (r && (r.ok || !remote || tries >= 3 || !(r.status === 429 || r.status >= 500))) break;
+        const ra = r ? Number(r.headers.get("retry-after")) : 0, wait = Math.min(ra > 0 ? ra * 1000 : 2000 * 2 ** tries, 30000);
+        if (r) await r.text().catch(() => {});
+        console.log(`[run] ${run.id} ${r ? "HTTP " + r.status : "no answer"} from the endpoint, trying again in ${Math.round(wait / 1000)}s`);
+        phase(`${r ? `The endpoint answered ${r.status}` : "No answer from the endpoint"}, trying again in ${Math.round(wait / 1000)}s`);
+        await sleep(wait);
+        if (run.stopped || run.abort.signal.aborted) throw new Error("stopped");
+      }
+      if (!r.ok) {
+        const t = await r.text(); let msg = t;
+        try { // a router passes on its provider's own words (OpenRouter: error.metadata.raw, provider_name): they say why
+          const j = JSON.parse(t), m = j.error?.metadata || {}, raw = typeof m.raw === "string" ? m.raw : m.raw ? JSON.stringify(m.raw) : "";
+          msg = (typeof j.error === "string" ? j.error : j.error?.message || t) + (raw ? ` (${m.provider_name ? m.provider_name + ": " : ""}${raw.slice(0, 400)})` : "");
+        } catch {}
+        throw new Error((remoteOf(model) ? `The endpoint answered HTTP ${r.status}: ` : "") + (msg || r.statusText));
+      }
       // Strata holds back a tool call's text (with Inkling even its name) and releases it whole at the end, and its prompt
       // progress stops before the prompt is fully read: the stream says nothing for minutes. When it has been quiet for a
       // second, its /metrics "live" block gives the real state and count: the step shows "Generating" and Strata's own
@@ -688,6 +770,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           if (j.choices?.[0]?.finish_reason) finish = j.choices[0].finish_reason;
           const d = j.choices && j.choices[0] && j.choices[0].delta;
           if (!d) continue;
+          if (d.reasoning && !d.reasoning_content) d.reasoning_content = d.reasoning; // some endpoints name it "reasoning"
           const ev = { type: "delta" };
           if (d.reasoning_content || d.content || d.tool_calls) { // one streamed chunk = one token (llama-server); prefer its own count when sent
             const g = cur.gen = cur.gen || { n: 0, total: 0, base: 0, t0: Date.now(), tool: null, sent: 0, thinking: false };
@@ -741,7 +824,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           }
           if (Date.now() - lastSave > SAVE_EVERY_MS && (cur.content || cur.reasoning)) {
             lastSave = Date.now();
-            const p = { role: "assistant", content: cur.content, _meta: `${model} · interrupted`, _partial: true };
+            const p = { role: "assistant", content: cur.content, _meta: `${nameOf(model)} · interrupted`, _partial: true };
             if (cur.reasoning) p._reasoning = cur.reasoning;
             save(run, p);
           }
@@ -765,7 +848,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
       } else if (!run.stopped && !looped && !interrupted) {
         failed = true;
         run.endReason = "an error: " + (e.cause?.code === "ECONNREFUSED" ? "llama-server couldn't be reached" : e.message); // a sub-agent's report says so
-        emit(run, { type: "failed", text: (cur.content ? cur.content + "\n\n" : "") + "Error: " + (e.cause?.code === "ECONNREFUSED" ? `Cannot reach llama-server at ${llama.url()}` : e.message) });
+        emit(run, { type: "failed", text: (cur.content ? cur.content + "\n\n" : "") + "Error: " + (e.cause?.code === "ECONNREFUSED" ? `Cannot reach ${remoteOf(model) ? "the endpoint at " + remoteOf(model).base : "llama-server at " + llama.url()}` : e.message) });
       }
     } finally {
       if (run.loopStop && !run.stopped) looped = true; // also when the loop above ended by itself (no error thrown)
@@ -807,14 +890,18 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     // with no thinking before it, the engine's own generation time is the reply's (4,988 tokens showed "0.0s" at 28.0 tok/s).
     const engineSecs = replied && g.base === 0 && timings?.predicted_ms > 0 ? timings.predicted_ms / 1000 : 0;
     const secs = Math.max((Date.now() - (replied ? g.t0 : t0)) / 1000, engineSecs).toFixed(1);
-    const meta = `${model} · ${secs}s` +
+    const meta = `${nameOf(model)} · ${secs}s` + // the loadout's name, as the user named it
       (replied ? ` · ${g.n} tok` + (timings?.predicted_per_second ? ` @ ${timings.predicted_per_second.toFixed(1)} tok/s` : "") : "") +
-      (run.stopped ? " · stopped" : interrupted ? " · interrupted" : looped ? " · stopped: repeating" : runaway ? " · stopped: repeated tool calls" : finish === "length" ? " · cut off (length limit)" : "");
+      (run.stopped ? " · stopped" : interrupted ? " · interrupted" : looped ? " · stopped: repeating" : runaway ? " · stopped: repeated tool calls" : finish === "length" ? " · cut off (length limit)" : "") +
+      (run.tools.length && noTools.has(toolsKey(model)) ? " · answered without tools (the model doesn't support them)" : "");
     const thinkSecs = think0 === null ? null : +(((think1 ?? Date.now()) - think0) / 1000).toFixed(1);
     const tb = run.think.budget, note = (run.think.message || "").trim();
     const budgetHit = !!(cur.reasoning && tb > 0 && (cur.reasoning.length / 3.6 >= tb * 0.9 || (note && cur.reasoning.trim().endsWith(note))));
     if (!retry && !failed) run.unreadable = 0;
-    return { content: cur.content, reasoning: cur.reasoning, toolCalls: looped || interrupted ? [] : toolCalls, usage, meta, failed, retry, thinkSecs, budgetHit, looped, interrupted, runaway, t0 };
+    // A connected endpoint that stopped at its length limit before the reply limit qqstudio sent: its context is full, and
+    // prompt + reply is about its real size (any OpenAI-style endpoint gives these counts)
+    const ctxFull = remoteOf(model) && finish === "length" && usage?.prompt && usage.completion != null && !(run.maxTokens && usage.completion >= run.maxTokens) ? usage.prompt + usage.completion : 0;
+    return { content: cur.content, reasoning: cur.reasoning, toolCalls: looped || interrupted ? [] : toolCalls, usage, meta, failed, retry, thinkSecs, budgetHit, looped, interrupted, runaway, t0, ctxFull };
   }
 
   // The instructions: the page's system prompt plus the compact list of tools on request (minus those with full details).
@@ -998,6 +1085,31 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
 
   // The reply is about to end with tasks still not done on its list: models often say "all done" without updating it.
   // Once per reply, ask it to update the list (a hidden note, not shown as your message), then let it end.
+  // Continuous Work: the model says the task is done; the reply ends after this step's tool results.
+  function taskComplete(run, args) {
+    const summary = String(args.summary || args.text || "").trim().slice(0, 4000) || "(no summary)";
+    run.completed = summary;
+    emit(run, { type: "complete", summary });
+    return { status: "done", complete: summary, text: "Marked complete. End your turn now (no more tool calls). If the user sends another message, work on it." };
+  }
+  // Continuous Work: a step with no tool call doesn't end the task. Up to 2 notes in a row, then the reply stops.
+  async function workNudge(run) {
+    if (run.cwNudges >= 2) return false;
+    run.cwNudges++;
+    let open = [];
+    try { open = ((await readChat(run.id)).todo || []).filter((t) => t.status !== "done"); } catch {}
+    run.messages.push({ role: "user", _hidden: true, content: `[Note from qqstudio, not the user] Continuous Work is on: your last step had no tool call, so the task isn't marked done.${open.length ? ` Your task list still has ${open.length} open: ${open.map((t) => `"${t.text}"`).join(", ")}.` : ""} If the task is done (and checked), call task_complete with a short summary. Otherwise carry on with the next step.` });
+    await save(run);
+    console.log(`[run] ${run.id} continuous work: nudged (${run.cwNudges}/2)`);
+    return true;
+  }
+  // Continuous Work's optional limits per task (the reply, its sub-agents included): time and generated tokens.
+  function limitHit(run) {
+    const root = run.parentRun || run, { limitMin, limitTokens } = run.cw;
+    if (limitMin && Date.now() - root.t0 >= limitMin * 60000) return `the task's time limit (${limitMin} min) was reached`;
+    if (limitTokens && root.genDone + subTokens(root) >= limitTokens) return `the task's token limit (${limitTokens.toLocaleString("en-US")} generated tokens) was reached`;
+    return null;
+  }
   async function todoNudge(run) {
     if (run.todoNudged || run.parentRun || !(run.allowed.has("todo") || run.lazy.has("todo"))) return false;
     let chat = null; try { chat = await readChat(run.id); } catch {}
@@ -1193,6 +1305,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     }
     if (name === "memory" && run.memWs) return memoryTool(run, args);
     if (name === "read_session" && run.memWs) return readSession(run, args);
+    if (name === "task_complete" && run.cw && !run.parentRun) return taskComplete(run, args);
     if (!isEnabled(name)) return { status: "error", text: `ERROR: the tool "${name}" is disabled in Settings > Tools.` };
     if (name === "ask_user") return askUser(run, tc, args);
     if (name === "todo") return todoTool(run, args);
@@ -1201,7 +1314,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     if (spec && spec.approval) {
       let mode = "manual";
       try { mode = (await readChat(run.parentRun ? run.parentRun.id : run.id)).mode || "manual"; } catch {} // a sub-agent follows its main session
-      if (mode !== "auto") {
+      if (mode !== "auto" && mode !== "continuous" && !run.cw) { // Auto and Continuous Work: every tool runs without asking
         run.tool = { tc, status: "approval" };
         emit(run, { type: "tool", tc, status: "approval" });
         const ok = await new Promise((resolve) => (run.approval = { id: tc.id, resolve }));
@@ -1223,7 +1336,9 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     }
     const fixed = workspacePaths(run, name, callArgs);
     callArgs = fixed.args;
-    const out = await runTool(name, callArgs, { base: filesDirOf(run.id) });
+    run.toolAbort = new AbortController(); // Stop ends a tool that waits (check_background with wait)
+    const out = await runTool(name, callArgs, { base: filesDirOf(run.id), signal: run.toolAbort.signal });
+    run.toolAbort = null;
     console.log(`[tool] ${name} ${JSON.stringify(args).slice(0, 200)} (${Date.now() - t0}ms)`);
     let text = String(out.text), images = out.images || [];
     if (fixed.moved.length) text += `\n(File names were taken as being in the workspace folder: ${fixed.moved.join(", ")}.)`;
@@ -1353,6 +1468,8 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         await applyPending(run);
         await maybeCompact(run);
         if (run.stopped) break;
+        const lim = run.cw && limitHit(run);
+        if (lim) { await halt(run, `Stopped: ${lim}`); break; }
         if (run.loopStop) { // Stop on the loop warning while tools ran: end before asking the model again
           run.endReason = "it kept repeating the same text";
           emit(run, { type: "notice", text: "Stopped: the model kept repeating itself. Try again, or lower its temperature / add a presence penalty in its loadout (Settings > Loadouts)." });
@@ -1372,6 +1489,16 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         run.messages.push(msg);
         emit(run, { type: "assistant", msg, tot: run.genDone });
         await save(run);
+        if (r.ctxFull && !run.stopped) { // the endpoint's context is full: compact to its real size and ask again
+          const was = run.nCtx || await nCtx(run.model);
+          if (was && r.ctxFull < was * 0.98) {
+            run.nCtx = r.ctxFull;
+            if (!run.ctxNoted) { run.ctxNoted = true; emit(run, { type: "notice", text: `This endpoint's context looks like about ${r.ctxFull.toLocaleString()} tokens, smaller than the loadout's ${was.toLocaleString()}. Set Context size in the loadout to match (Settings > Loadouts); until then qqstudio compacts to fit.` }); }
+            console.log(`[run] ${run.id} the endpoint's context is full at ${r.ctxFull} tokens (loadout: ${was}); compacting to fit`);
+          }
+          // A cut-off step without a tool call isn't the model ending its turn: compact (top of the loop) and ask again, twice at most
+          if (!r.toolCalls.length && (run.ctxRetries = (run.ctxRetries || 0) + 1) <= 2) continue;
+        } else run.ctxRetries = 0;
         if (r.runaway) {
           emit(run, { type: "notice", text: `The model repeated the same tool call (${r.runaway.name}) over and over, so qqstudio cut the step short and ran each call once.` });
           run.dropNote = `\n\n[qqstudio: this step repeated the same call to ${r.runaway.name}; ${r.runaway.dropped} identical call${r.runaway.dropped === 1 ? " was" : "s were"} dropped. Make each tool call once, with real arguments.]`;
@@ -1381,10 +1508,16 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           if (run.pending.length && !run.stopped) continue; // a steer arrived as it finished: keep going
           if (liveSubs(run) && !run.stopped) { if (await idle(run)) continue; } // sub-agents still working: wait for a report or a message
           if (run.queue.length && !run.stopped && !liveSubs(run)) { releaseQueue(run); continue; } // the reply is complete: queued messages go in now, as one message
+          if (run.cw && !run.parentRun && !run.stopped && !liveSubs(run)) { // Continuous Work: a step with no tool call isn't the end
+            if (await workNudge(run)) continue;
+            await halt(run, "Stopped without task_complete: the model ended its turn with no tool call 3 times in a row");
+            break;
+          }
           if (!run.stopped && !liveSubs(run) && await todoNudge(run)) continue; // really ending: is its task list up to date?
           break;
         }
         const sig = [];
+        run.cwNudges = 0;
         for (const tc of r.toolCalls) { // every tool call needs a result, even if cancelled
           const res = run.stopped ? { status: "cancelled", text: "Cancelled by user." } : await callTool(run, tc);
           sig.push(tc.function.name, tc.function.arguments, res.text);
@@ -1401,6 +1534,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           if (res.images?.length) tm._images = run.vision && keepImages ? await keepImages(run.id, res.images, run.imgCache) : res.images;
           const saved = (tm._images || []).map((im, k) => im.file && `- ${tm._images.length > 1 ? `${k + 1}. ` : ""}${im.caption ? im.caption + ": " : ""}${im.file}`).filter(Boolean);
           if (saved.length) tm.content += `\n\n[Saved copies of ${saved.length > 1 ? "these pictures" : "this picture"}, exactly as you were shown ${saved.length > 1 ? "them" : "it"}. To work on ${saved.length > 1 ? "one" : "it"} (a script, an edit, a measurement), use the file below; don't download it again:\n${saved.join("\n")}]`;
+          if (res.complete) tm._complete = res.complete; // task_complete: the page shows "Task complete" under it
           if (res.answers) tm._answers = res.answers; // the card shows them when the session is opened again
           if (res.agent) tm._agent = res.agent; // run_agent: the chip for the sub-agent it started
           run.messages.push(tm);
@@ -1411,7 +1545,15 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         // The same calls with the same arguments giving the same results, 3 steps in a row: it's stuck.
         const k = JSON.stringify(sig);
         same = k === lastSig ? same + 1 : 1; lastSig = k;
-        if (same >= 3 && !run.stopped) { await halt(run, "Stopped: the same tool call gave the same result 3 times in a row"); break; }
+        if (same >= 3 && !run.stopped) {
+          if (!run.cw) { await halt(run, "Stopped: the same tool call gave the same result 3 times in a row"); break; }
+          // Continuous Work: nobody may be there to press Continue, so the model gets a note and the work goes on
+          const lastT = [...run.messages].reverse().find((m) => m.role === "tool");
+          if (lastT) { lastT.content += REPEAT_NOTE; await save(run); }
+          same = 0;
+          console.log(`[run] ${run.id} continuous work: same call 3 times, noted`);
+        }
+        if (run.completed) { if (!run.pending.length) break; run.completed = null; } // task_complete: done, unless a message arrived meanwhile
         // Sub-agents running: the reply waits here for a report (or a message from the user) before its next step, rather
         // than working alongside them. Working alongside led models to poll, give up on, or redo the sub-agent's work,
         // and every request competes with the sub-agent for the same model anyway.
@@ -1439,7 +1581,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
       if (cleared.todo) emit(run, { type: "todo", items: [] });
       await save(run, null, { ...cleared, ...(run.clients.size ? {} : { unread: true }) }); // nobody watching: mark it for the sidebar
       runs.delete(run.id);
-      emit(run, { type: "done", ...stat });
+      emit(run, { type: "done", ...stat, end: run.endReason || null, complete: run.completed || null }); // why it ended (a client that connected late missed the halted/failed event)
       for (const c of run.clients) c.end();
       console.log(`[run] ${run.id} finished${run.stopped ? " (stopped)" : ""}`);
       if (run.messages.length > run.startLen) afterReply(run);
@@ -1456,6 +1598,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     if (run.stream) try { run.stream.cancel().catch(() => {}); } catch {} // a locked (being read) body throws: the loop's own check ends it
     if (run.approval) run.approval.resolve(false);
     if (run.question) run.question.resolve(null);
+    if (run.toolAbort) run.toolAbort.abort();
     for (const s of run.subs?.values() || []) if (s.status === "running") stop(s.run); else if (s.status === "pending") cancelPending(run, s, "the reply was stopped"); // the main reply's Stop stops its sub-agents
     if (run.wake) run.wake();
   }
@@ -1486,6 +1629,15 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     for (const g of Array.isArray(body.deferred) ? body.deferred : [])
       if (g && g.key && g.name && Array.isArray(g.tools) && g.tools.length)
         deferred.set(g.key, { key: String(g.key), name: String(g.name), note: String(g.note || ""), tools: g.tools.filter((t) => t?.function?.name) });
+    // Continuous Work (the session's approval mode; a sub-agent follows its main session): nobody may be there to answer, so
+    // no ask_user. Its limits per task come from Settings > Sessions.
+    const cw = opts.parentRun ? opts.parentRun.cw : (body.mode || chat.mode) === "continuous"
+      ? { limitMin: Number(getConfig().cwLimitMin) || 0, limitTokens: Number(getConfig().cwLimitTokens) || 0 } : null;
+    if (cw) {
+      const noAsk = (t) => t.function.name !== "ask_user";
+      for (let i = tools.length - 1; i >= 0; i--) if (!noAsk(tools[i])) tools.splice(i, 1);
+      for (const [k, g] of deferred) { g.tools = g.tools.filter(noAsk); if (!g.tools.length) deferred.delete(k); }
+    }
     if (deferred.size) tools.push(enableSpec([...deferred.values()].map((g) => g.name)));
     // Tools on request (lazytools.js): large MCP servers are listed by name; details come from tool_info.
     const all = toolList(), byName = new Map(all.map((t) => [t.name, t]));
@@ -1527,17 +1679,19 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     const memWs = opts.parentRun ? null : memoryWs(id);
     const memSnap = memWs ? (typeof chat.memory === "string" ? chat.memory : memory.text(memWs)) : null;
     if (memWs) tools.push(memory.SPEC(memCap()), READ_SESSION_SPEC);
+    if (cw && !opts.parentRun) tools.push(COMPLETE_SPEC);
     const pageSystem = String(body.system || "");
     const budget = body.think?.budget;
     const run = {
-      id, model: body.model, pageSystem, baseSystem: pageSystem + (memWs ? memory.section(memSnap) : ""), system: "", baseTools: tools, tools: [], allowed: new Set(),
+      id, model: body.model, pageSystem, plainSystem: String(body.plainSystem || ""), baseSystem: pageSystem + (cw && !opts.parentRun ? CW_PROMPT : "") + (memWs ? memory.section(memSnap) : ""), system: "", baseTools: tools, tools: [], allowed: new Set(),
       memWs, memSnap,
+      cw, cwNudges: 0, completed: null, toolAbort: null, // Continuous Work: its limits, nudges in a row, task_complete's summary
       vision: visionOf(body.model), imgCache: new Map(),
       lazy: lazyPool, promoted, listed, used: new Set(), byName, order: new Map(all.map((t, i) => [t.name, i])),
       viaCall: lazyPool.size > 0 || deferred.size > 0, // tool_info / call_tool are offered
       think: { body: body.think?.body || {}, budget: body.think?.budget ?? null, message: body.think?.message || "" },
       deferred, loaded,
-      maxTokens: outputCap(budget),
+      maxTokens: remoteOf(body.model) ? Number(getConfig().replyTokens) || undefined : outputCap(budget), // an endpoint: the reply limit as given, or none (hosted models have their own caps)
       t0: Date.now(), genDone: 0, // for "N tokens in 1m 2s" under the reply
       messages: (chat.messages || []).filter((m) => !m._partial),
       startLen: (chat.messages || []).filter((m) => !m._partial).length,
@@ -1642,7 +1796,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     deleted: (id) => { const r = runs.get(id); if (r) { r.deleted = true; stop(r); } },
     modeChanged: (id, mode) => {
       const r = runs.get(id);
-      if (mode !== "auto" || !r) return;
+      if ((mode !== "auto" && mode !== "continuous") || !r) return; // (Continuous Work itself starts with the next reply)
       if (r.approval) r.approval.resolve(true);
       for (const s of r.subs.values()) if (s.status === "running" && s.run?.approval) s.run?.approval.resolve(true); // sub-agents follow the main session
     },

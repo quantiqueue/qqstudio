@@ -93,6 +93,9 @@
   .dlg .opt .txt { display:flex; flex-direction:column; gap:3px; flex:1; min-width:0; }
   .dlg .opt .txt small { color:var(--muted); font-size:11px; line-height:1.4; white-space:normal; }
   .dlg .opt input { margin-top:1px; }
+  .dlg .cw-limits { display:flex; align-items:center; gap:8px; flex-wrap:wrap; color:var(--muted); font-size:12px; margin:-4px 0 0 34px; }
+  .dlg .cw-limits input { width:70px; }
+  .dlg .cw-limits[hidden] { display:none; }
   .wsview h3 { display:flex; align-items:center; gap:8px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:600; margin-top:28px; margin-bottom:8px; }
   .wsview h3 .sp { flex:1; }
   .wsview h3 button { text-transform:none; letter-spacing:0; font-weight:400; font-size:12px; padding:3px 10px; }
@@ -424,6 +427,7 @@
   .pm-empty a, .pm-foot a { color:var(--accent); }
   .pm-foot { border-top:1px solid var(--line); margin-top:6px; padding:8px 14px 4px; color:var(--muted); }
   .mode-menu { width:300px; left:auto; right:0; } /* opens leftwards so it stays inside the window */
+  .mode-menu .mm-note { color:var(--muted); font-size:12px; line-height:1.45; padding:4px 10px 8px; }
   .mm-row { display:flex; align-items:flex-start; gap:10px; width:100%; padding:8px 14px; border:none; border-radius:0; background:none; color:var(--text); text-align:left; font-size:13px; }
   .mm-row:hover { background:#1b1f27; }
   .mm-row.on { background:#1f2a3d; }
@@ -450,7 +454,7 @@
   .lm-row { display:flex; align-items:flex-start; gap:9px; width:100%; padding:7px 14px; border:none; border-radius:0; background:none; color:var(--text); text-align:left; font-size:13px; }
   .lm-row:hover, .lm-row:focus-visible { background:#1b1f27; outline:none; } .lm-row.on { background:#1f2a3d; }
   .lm-row .d { width:7px; height:7px; border-radius:50%; flex:none; margin-top:5px; background:transparent; }
-  .lm-row .d.loaded { background:#4fc98a; } .lm-row .d.loading { background:#e3b04b; }
+  .lm-row .d.loaded, .lm-row .d.connected { background:#4fc98a; } .lm-row .d.loading { background:#e3b04b; } .lm-row .d.unreachable { background:#e5534b; }
   .lm-row .t { flex:1; min-width:0; overflow-wrap:anywhere; }
   .lm-row.on .nm::after { content:" ✓"; color:var(--accent); }
   .lm-row small { display:block; color:var(--muted); margin-top:2px; line-height:1.35; }
@@ -542,8 +546,8 @@
 <div id="wsDialog" class="modal" hidden><form class="dlg" id="wsForm">
   <h3 id="wsDlgTitle">New workspace</h3>
   <label>Name<input id="wsName" maxlength="80" autocomplete="off" required></label>
-  <label>Description <small>(also given to the model as instructions for every session here)</small><textarea id="wsDesc" maxlength="4000" rows="5"></textarea></label>
-  <label class="opt"><input type="checkbox" id="wsMem"><span class="txt">Memory<small>Sessions here keep what matters for later sessions: preferences, facts about the project, decisions. It happens by itself after each reply.</small></span></label>
+  <label>Description <small>(with Memory on, also given to the model as instructions for every session here)</small><textarea id="wsDesc" maxlength="4000" rows="5"></textarea></label>
+  <label class="opt"><input type="checkbox" id="wsMem"><span class="txt">Memory<small>Sessions here keep what matters for later sessions: preferences, facts about the project, decisions. It happens by itself after each reply. The model also gets the workspace's name and description.</small></span></label>
   <div class="err" id="wsErr"></div>
   <div class="row"><button type="button" id="wsDel" class="danger" hidden>Delete workspace</button><span class="sp"></span>
     <button type="button" id="wsCancel">Cancel</button><button type="submit" class="primary" id="wsOk">Create</button></div>
@@ -889,23 +893,26 @@ $("effortBtn").onclick = (e) => { e.stopPropagation(); toggleEffort(); };
 $("effortMenu").onclick = (e) => e.stopPropagation();
 
 
-// ---------- per-chat mode (manual = ask per Settings, auto = never ask) ----------
+// ---------- per-chat mode (continuous = work until done, auto = never ask, manual = ask per Settings) ----------
 const MODES = [
-  ["manual", "⚠️", "Manual", "Ask before running tools marked \u201cAsk first\u201d in Settings"],
+  ["continuous", "🔁", "Continuous Work", "Keep working until the task is done or you stop it: every tool runs without asking, no questions. You can still steer with messages."],
   ["auto", "⏩", "Auto", "Run all enabled tools without asking"],
+  ["manual", "⚠️", "Manual", "Ask before running tools marked \u201cAsk first\u201d in Settings"],
 ];
+const modeKey = () => (MODES.some((x) => x[0] === chat.mode) ? chat.mode : "manual");
 function renderMode() {
-  const m = chat.mode === "auto" ? "auto" : "manual";
+  const m = modeKey();
   const [, ic, name, desc] = MODES.find((x) => x[0] === m);
   const b = $("modeBtn");
-  b.textContent = name; b.title = `Tool approval: ${name}. ${desc}`;
-  b.classList.toggle("auto", m === "auto");
+  b.textContent = name;
+  b.title = `Tool approval: ${name}. ${desc}`;
+  b.classList.toggle("auto", m !== "manual");
   renderModeMenu();
 }
 function renderModeMenu() {
   const menu = $("modeMenu");
   if (menu.hidden) return;
-  const cur = chat.mode === "auto" ? "auto" : "manual";
+  const cur = modeKey();
   menu.innerHTML = "";
   menu.appendChild(el("h4", null, "Tool approval"));
   for (const [v, ic, name, desc] of MODES) {
@@ -927,7 +934,7 @@ function toggleMode(force) {
 async function setMode(m) {
   chat.mode = m;
   renderMode();
-  if (m === "auto" && pendingApproval) pendingApproval(true); // switching to Auto approves a waiting prompt
+  if (m !== "manual" && pendingApproval) pendingApproval(true); // switching to Auto (or Continuous Work) approves a waiting prompt
   if (chat.id) fetch(`/api/chats/${chat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: m }) }).catch(() => {});
 }
 $("modeBtn").onclick = (e) => { e.stopPropagation(); toggleMode(); };
@@ -949,7 +956,7 @@ async function loadModels() {
     for (const m of j.models) {
       modelVision[m.id] = !!m.vision; modelMeta[m.id] = m;
       const name = m.name || m.id;
-      const o = modelSel.appendChild(el("option", null, name + (m.status === "loaded" ? "  · loaded" : m.status === "loading" ? "  · loading" : "")));
+      const o = modelSel.appendChild(el("option", null, name + (m.status === "loaded" ? "  · loaded" : m.status === "loading" ? "  · loading" : m.status === "connected" ? "  · connected" : m.status === "unreachable" ? "  · unreachable" : "")));
       o.title = [m.engineName && `Engine: ${m.engineName}`, m.vision && "Can see images", m.id !== name && `id: ${m.id}`].filter(Boolean).join("\n");
       o.value = m.id;
     }
@@ -982,7 +989,7 @@ function renderModelMenu() {
   if (!opts.length) { const e = menu.appendChild(el("div", "pm-empty")); e.innerHTML = 'No loadouts yet. <a href="/settings#loadouts">Create one in Settings</a>'; return; }
   const named = {}; for (const o of opts) { const m = modelMeta[o.value]; if (m) named[m.name || m.id] = (named[m.name || m.id] || 0) + 1; }
   for (const o of opts) {
-    const m = modelMeta[o.value], on = o.value === modelSel.value, st = m?.status === "loaded" || m?.status === "loading" ? m.status : "";
+    const m = modelMeta[o.value], on = o.value === modelSel.value, st = ["loaded", "loading", "connected", "unreachable"].includes(m?.status) ? m.status : "";
     const r = menu.appendChild(el("button", "lm-row" + (on ? " on" : "")));
     r.type = "button"; r.setAttribute("role", "option"); r.setAttribute("aria-selected", String(on)); r.title = o.title || "";
     r.appendChild(el("span", "d " + st));
@@ -1117,13 +1124,16 @@ const isLoaded = (key) => (chat.loaded || []).includes(key);
 const groupOn = (mode) => mode === "on";
 const mcpOn = (server) => groupOn(mcpMode(server), "mcp:" + server);
 const catOn = (cat) => groupOn(catMode(cat), "cat:" + cat);
+const contOn = () => chat.mode === "continuous"; // the session's approval mode is Continuous Work
 function activeTools() {
   if (toolInfo.enabled === false) return [];
+  const cw = contOn();
   const autoSkills = skillList.some((s) => skillMode(s.name) === "auto");
   return toolInfo.tools.filter((t) => {
     if (!t.enabled) return false;
     if (t.server) return mcpOn(t.server);
     if (t.name === "load_skill") return autoSkills;
+    if (cw && t.name === "ask_user") return false;
     return catOn(t.category);
   });
 }
@@ -1150,7 +1160,7 @@ function deferredGroups() {
     Agents: "hand separate pieces of work to sub-agents that work in the background and report back",
   };
   for (const cat of CATS) {
-    if (catMode(cat) !== "auto") continue;
+    if (catMode(cat) !== "auto" || (cat === "Questions" && contOn())) continue;
     const tools = toolInfo.tools.filter((t) => t.enabled && !t.server && t.category === cat);
     if (!tools.length) continue;
     out.push({ key: "cat:" + cat, name: cat, desc: CAT_DESC[cat] || cat, tools,
@@ -1196,14 +1206,17 @@ function systemPrompt(specs = activeTools(), pinned = [], deferred = deferredGro
   if (servers.length) lines.push(`You also have tools from connected services: ${servers.join(", ")} (tool names start with the service name).`);
   if (on.size || deferred.length) {
     lines.push("Only use the tools listed to you. Never say you cannot do something a tool can do.");
-    if (specs.some((t) => t.approval) && chat.mode !== "auto") lines.push("Some actions ask the user for approval automatically, so just call the tool.");
+    if (specs.some((t) => t.approval) && chat.mode !== "auto" && !contOn()) lines.push("Some actions ask the user for approval automatically, so just call the tool.");
     lines.push("If a tool returns an error, read it and try a corrected call.");
   } else lines.push("You have no tools available; answer from your own knowledge.");
+  lines.push("When you make something that can be checked (code you can run, a project with tests), check it before saying it's done.");
   lines.push("After you have what you need, answer concisely.");
   const w = curWs();
   if (w) {
-    out0 = `\n\nThis session is in the workspace "${w.name}". Its folder is ${w.dir}. Save files you create there unless the user names another place.`;
-    if (w.description.trim()) out0 += `\nWorkspace instructions:\n${w.description.trim()}`;
+    // The workspace's name and description go to the model only with workspace memory on; the folder always (file tools need it)
+    out0 = w.memory ? `\n\nThis session is in the workspace "${w.name}". Its folder is ${w.dir}.` : `\n\nThis session's folder is ${w.dir}.`;
+    out0 += " Save files you create there unless the user names another place.";
+    if (w.memory && w.description.trim()) out0 += `\nWorkspace instructions:\n${w.description.trim()}`;
   }
   let out = lines.join(" ") + out0;
   if (deferred.length) out += "\n\nMore tools you can turn on. When a task needs one of these groups, call enable_tools with its name first; its tools can be called right after:\n" +
@@ -1904,6 +1917,8 @@ function renderChat(live = false) {
   } finally { renderingHistory = false; }
   const lastA = [...chat.messages].reverse().find((m) => m.role === "assistant");
   if (lastA?._stop && chat.messages[chat.messages.length - 1].role !== "user" && !live) add(stopLine(lastA._stop));
+  const lastM = chat.messages[chat.messages.length - 1];
+  if (lastM?._complete && !live) showDone(lastM._complete);
   toBottom();
 }
 // Where the session was compacted: everything above is replaced by this summary in what the model gets.
@@ -1919,6 +1934,12 @@ function summaryDivider(m) {
   return d;
 }
 // "Stopped after N steps" line with a Continue button: starts a new run that picks up where this one ended.
+// Continuous Work: the model called task_complete. Its summary is shown as a reply (it's otherwise inside the folded
+// tool calls), then the status line; the session waits for the user's next message.
+function showDone(summary) {
+  if (summary && summary !== "(no summary)") add(el("div", "msg assistant")).appendChild(el("div", "md")).innerHTML = mdRender(summary);
+  const d = add(el("div", "stopline")); d.appendChild(el("span", null, "Task complete · waiting for steering"));
+}
 function stopLine(text) {
   const d = el("div", "stopline");
   d.appendChild(el("span", null, text));
@@ -2112,7 +2133,7 @@ async function renderWsView() {
   head.appendChild(el("h2", null, w.name));
   const edit = head.appendChild(el("button", null, "Edit")); edit.type = "button"; edit.onclick = () => wsDialog(w);
   const ns = head.appendChild(el("button", "primary", "＋ New session")); ns.type = "button"; ns.onclick = () => newChat(id);
-  v.appendChild(el("div", "wsv-desc" + (w.description.trim() ? "" : " none"), w.description.trim() || "No description. Edit to add one; it is also given to the model as instructions."));
+  v.appendChild(el("div", "wsv-desc" + (w.description.trim() ? "" : " none"), w.description.trim() || "No description. Edit to add one; with Memory on, it is also given to the model as instructions."));
   const sessions = chatList.filter((c) => (c.workspace || defaultWs) === id);
   v.appendChild(el("h3", null, `Sessions · ${sessions.length}`));
   if (!sessions.length) v.appendChild(el("div", "wsv-empty", "No sessions yet."));
@@ -2123,7 +2144,7 @@ async function renderWsView() {
       const dot = dotOf(c);
       if (dot) { const sp = it.appendChild(el("span", "run-dot " + dot[0])); sp.title = dot[1]; sp.style.cssText = "width:7px;height:7px;border-radius:50%;flex:none;background:" + (dot[0] === "waiting" ? "#e3b04b" : dot[0] === "unread" ? "#4fc98a" : "var(--accent)"); }
       it.appendChild(el("span", "t", c.title || "Untitled"));
-      if (c.model) it.appendChild(el("small", null, c.model));
+      if (c.model) it.appendChild(el("small", null, modelMeta[c.model]?.name || c.model)); // the loadout's name
       it.appendChild(el("small", null, ago(c.updated || 0)));
       it.onclick = () => loadChat(c.id);
     }
@@ -2325,7 +2346,8 @@ function wsDialog(w = null) {
   const d = $("wsDialog");
   $("wsDlgTitle").textContent = w ? "Edit workspace" : "New workspace";
   $("wsOk").textContent = w ? "Save" : "Create";
-  $("wsName").value = w ? w.name : ""; $("wsDesc").value = w ? w.description : ""; $("wsMem").checked = w ? !!w.memory : true; // new workspaces: memory on $("wsErr").textContent = "";
+  $("wsName").value = w ? w.name : ""; $("wsDesc").value = w ? w.description : ""; $("wsMem").checked = w ? !!w.memory : true; // new workspaces: memory on
+  $("wsErr").textContent = "";
   const del = $("wsDel");
   del.hidden = !w || w.isDefault; del.classList.remove("armed"); del.textContent = "Delete workspace";
   del.onclick = async () => {
@@ -2639,6 +2661,7 @@ function onRunEvent(ev, id) {
     }
     case "loaded": chat.loaded = ev.loaded; renderToolbarState(); renderPlus(); break;
     case "halted": add(stopLine(ev.text)); break;
+    case "complete": break; // task_complete: the status line is drawn when the reply ends (below its last tool result)
     case "steer_pending": if (!pendingEls.has(ev.id)) { pendingBubble(ev); follow(); } break; // sent from another tab
     case "pending_mode": setPendingMode(ev.id, ev.mode); break;
     case "pending_cancel": pendingEls.get(ev.id)?.remove(); pendingEls.delete(ev.id); break; // cancelled, or cleared by Stop
@@ -2659,6 +2682,7 @@ function onRunEvent(ev, id) {
       const lastA = [...chat.messages].reverse().find((m) => m.role === "assistant");
       if (lastA && ev.ms != null) lastA._run = { tokens: ev.tokens, ms: ev.ms, ...(ev.sub ? { sub: ev.sub } : {}) };
       footEnd(ev);
+      if (chat.messages[chat.messages.length - 1]?._complete) showDone(chat.messages[chat.messages.length - 1]._complete); // Continuous Work: the task is done
       showLoopWarn(null);
       for (const c of agentChips.values()) if (chipLive(c.info)) agentChip({ id: c.info.id, status: "stopped", tc: null }); // the reply ended: none of its sub-agents still runs
       if (es) { es.close(); es = null; } endRun(id, false); break;
@@ -2676,7 +2700,7 @@ async function startRun(c) {
       .map((x) => fetch("/api/skills/get?name=" + encodeURIComponent(x.name)).then((r) => (r.ok ? r.json() : null)).catch(() => null)))).filter(Boolean);
     const tp = thinkParams(c);
     const r = await fetch("/api/runs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
-      chatId: c.id, model: modelSel.value, system: systemPrompt(specs, pinned, deferred), tools: specs.map((s) => s.spec),
+      chatId: c.id, model: modelSel.value, system: systemPrompt(specs, pinned, deferred), plainSystem: systemPrompt([], pinned, []), tools: specs.map((s) => s.spec), // plainSystem: for a model that can't take tools
       deferred: deferred.map((g) => ({ key: g.key, name: g.name, note: g.note, tools: g.tools.map((t) => t.spec) })),
       think: { body: tp.body, budget: tp.budget, message: thinkCfg.message },
     }) });

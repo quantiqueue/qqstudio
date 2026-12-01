@@ -13,6 +13,8 @@ const DATA = require("./paths"); // must load first: migrates old data into %USE
 const ws = require("./workspaces");
 ws.init(); // makes Default, moves the old chats\ folder into it
 const lazyTools = require("./lazytools");
+const keys = require("./keys");
+require("./secrets").setKnown(() => [...keys.all(), ...llama.all().map((e) => e.keyEnv && process.env[e.keyEnv]).filter(Boolean)]); // endpoint keys never reach a session, whatever they look like
 const { ROOTS, addRoot, removeRoot, runTool, toolList, toolSettings, saveToolSettings, isEnabled, resolvePath, servable, allowServe, IMAGE_EXT } = require("./tools");
 const hf = require("./hf");
 const presets = require("./presets");
@@ -93,7 +95,84 @@ function visionMap() {
   return out;
 }
 // A loadout can see when vision is on for it and its model has an mmproj; ids that aren't loadouts: the old rule.
-const visionOf = (model) => { const v = loadouts.visionOf(model); return v === null ? !!visionMap().get(model) : v; };
+const visionOf = (model) => { if (remoteOf(model)) return !!loadouts.get(model)?.vision; const v = loadouts.visionOf(model); return v === null ? !!visionMap().get(model) : v; };
+// Engines qqstudio talks to but doesn't run: type "openai", an OpenAI-compatible endpoint (a hosted model, a router, a
+// server elsewhere): {id, type: "openai", url}. The API key lives in keys.json (keys.js: never sent to a page), or in the
+// environment variable an engine's keyEnv names. Their loadouts carry {remoteModel, context?, vision?}. Nothing
+// is loaded or ejected for them.
+function remoteOf(model) {
+  const lo = loadouts.get(model), e = lo && llama.byId(lo.engine);
+  if (!e || e.type !== "openai" || !e.url) return null;
+  const base = String(e.url).replace(/\/+$/, "");
+  return { chat: /\/v\d+$/.test(base) ? base + "/chat/completions" : base + "/v1/chat/completions", base,
+    key: keys.get(e.id) || (e.keyEnv && process.env[e.keyEnv]) || "", model: lo.remoteModel || lo.model || lo.id, context: Number(lo.context) || 0 };
+}
+// A connected engine's model list and whether it answers: GET <url>/models (the OpenAI shape, {data: [{id}]}), kept 30 s.
+// The page shows "Connected · N models" or the error; the loadout editor offers the names.
+const remoteChecks = new Map(); // engine id -> { at, ok, models, error, job }
+const modelsUrl = (e) => { const b = String(e.url).replace(/\/+$/, ""); return /\/v\d+$/.test(b) ? b + "/models" : b + "/v1/models"; };
+// Why a request to an endpoint failed, in words ("fetch failed" says nothing).
+function netError(err) {
+  if (err.name === "TimeoutError") return "no answer within 8 s";
+  const code = err.cause?.code || err.cause?.errors?.[0]?.code || "";
+  const say = { ECONNREFUSED: "nothing answers at that address (connection refused)", ENOTFOUND: "the host name isn't found", EAI_AGAIN: "the host name can't be looked up right now",
+    ECONNRESET: "the connection was reset", ETIMEDOUT: "the connection timed out", EHOSTUNREACH: "the host can't be reached", CERT_HAS_EXPIRED: "the server's certificate has expired",
+    DEPTH_ZERO_SELF_SIGNED_CERT: "the server's certificate is self-signed", UNABLE_TO_VERIFY_LEAF_SIGNATURE: "the server's certificate can't be verified" }[code];
+  return say || (code ? `${err.message} (${code})` : err.cause?.message || err.message);
+}
+// What a connected engine's model list says about each model, when it says it (OpenRouter fills most of these; vLLM and
+// LM Studio some; plain lists none): read once when the engine is connected (or its URL changes), and again only on
+// the Models tab's refresh. Saved in engines/connected/<id>.json: {at, models: {<id>: {name, description, context,
+// vision, tools, price: {in, out} per million tokens}}}. The page links OpenRouter's models to their pages.
+const detailsFile = (id) => path.join(DATA.enginesDir, "connected", id.replace(/[^\w.-]/g, "_") + ".json");
+const remoteDetails = (id) => DATA.readJson(detailsFile(id), null);
+function modelDetails(list) {
+  const out = {}, num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+  for (const m of list) {
+    if (!m || typeof m !== "object" || !(m.id || m.name)) continue;
+    const d = {}, id = String(m.id || m.name);
+    if (typeof m.name === "string" && m.name && m.name !== id) d.name = m.name.slice(0, 120);
+    if (typeof m.description === "string" && m.description) d.description = m.description.slice(0, 600);
+    const ctx = num(m.context_length) || num(m.top_provider?.context_length) || num(m.max_model_len) || num(m.loaded_context_length) || num(m.max_context_length);
+    if (ctx) d.context = ctx;
+    const ins = m.architecture?.input_modalities;
+    if (Array.isArray(ins)) d.vision = ins.includes("image");
+    if (Array.isArray(m.supported_parameters)) d.tools = m.supported_parameters.includes("tools");
+    const p = m.pricing;
+    if (p && p.prompt != null && p.completion != null && Number.isFinite(Number(p.prompt)) && Number.isFinite(Number(p.completion)))
+      d.price = { in: +(Number(p.prompt) * 1e6).toFixed(4), out: +(Number(p.completion) * 1e6).toFixed(4) };
+    if (Object.keys(d).length) out[id] = d;
+  }
+  return out;
+}
+function checkRemote(e, fresh = false) {
+  const c = remoteChecks.get(e.id);
+  if (c && c.job) return c.job;
+  if (c && !fresh && Date.now() - c.at < 30000) return Promise.resolve(c);
+  const key = keys.get(e.id) || (e.keyEnv && process.env[e.keyEnv]) || "";
+  const job = (async () => {
+    let out;
+    try {
+      const r = await fetch(modelsUrl(e), { headers: key ? { Authorization: "Bearer " + key } : {}, signal: AbortSignal.timeout(8000) });
+      const t = await r.text();
+      let j = null; try { j = JSON.parse(t); } catch {}
+      if (!r.ok) out = { ok: false, error: `HTTP ${r.status}` + ((j && (j.error?.message || (typeof j.error === "string" && j.error))) ? ": " + (j.error.message || j.error) : ""), models: [] };
+      else {
+        const list = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : Array.isArray(j) ? j : [];
+        out = { ok: true, models: [...new Set(list.map((m) => (typeof m === "string" ? m : m && (m.id || m.name))).filter(Boolean))].sort((a, b) => a.localeCompare(b)) };
+        if (fresh || !remoteDetails(e.id)) { // saved once (connect, a new URL, the refresh icon); the 30 s check only says it answers
+          try { fs.mkdirSync(path.dirname(detailsFile(e.id)), { recursive: true }); DATA.writeJson(detailsFile(e.id), { at: Date.now(), models: modelDetails(list) }); } catch {}
+        }
+      }
+    } catch (err) { out = { ok: false, error: netError(err), models: [] }; }
+    const done = { ...out, at: Date.now() };
+    remoteChecks.set(e.id, done);
+    return done;
+  })();
+  remoteChecks.set(e.id, { ...(c || { at: 0, ok: null, models: [] }), job });
+  return job;
+}
+const remoteView = (e) => { const c = remoteChecks.get(e.id) || {}; return { connected: c.ok ?? null, modelCount: (c.models || []).length, error: c.error || null, checkedAt: c.at || null, hasKey: !!keys.get(e.id), keyHint: keys.hint(e.id) }; };
 // One loadout runs at a time, as its own llama-server process (llama.js). Model requests hold the running loadout
 // while they stream (inflight), so it is never stopped or swapped under a reply: a request for another loadout
 // waits until those finish, then switches.
@@ -119,7 +198,7 @@ async function regenPresets() {
 // function that releases it when the request ends. phase(text) shows progress in the reply; signal stops waiting.
 async function ensureEngine(model, phase, signal) {
   const lo = loadouts.get(model);
-  if (!lo || process.env.LLAMA_URL) return () => {};
+  if (!lo || process.env.LLAMA_URL || remoteOf(model)) return () => {};
   const job = switching.then(async () => {
     for (let shown = null; ; ) {
       if (signal?.aborted) throw new Error("stopped");
@@ -164,6 +243,7 @@ async function ensureEngine(model, phase, signal) {
 async function preload(id) {
   const lo = loadouts.get(id);
   if (!lo) throw Object.assign(new Error("No such loadout"), { status: 404 });
+  if (remoteOf(id)) return; // a connected engine: nothing to load
   const c = llama.current(), sp = loadouts.spec(id);
   if (!sp) throw Object.assign(new Error(`The model for "${lo.name}" can't be found, or it has no engine`), { status: 400 });
   if (c.loadout === id && c.sig === sp.sig) return;
@@ -223,6 +303,7 @@ async function forceEject(lo) {
 const withEjecting = (s) => (ejecting && s && s.loadout === ejecting.loadout ? { ...s, ejecting: ejecting.force ? "force" : ejectWaitsFor(ejecting.loadout) || "memory" } : s);
 // Whether a loadout is loaded / loading / failed (null: not running).
 async function modelState(id) {
+  if (remoteOf(id)) return "loaded"; // nothing to load: the endpoint answers or the request says why not
   const s = await llama.status();
   return s.loadout === id ? (s.state === "stopped" ? null : s.state) : null;
 }
@@ -339,8 +420,9 @@ async function handleModels(res) {
   const los = loadouts.list();
   if (los.length) {
     const s = await llama.status();
+    const remoteState = (l) => { const e = llama.byId(l.engine); if (e) checkRemote(e).catch(() => {}); const c = e && remoteChecks.get(e.id); return c && c.ok === true ? "connected" : c && c.ok === false ? "unreachable" : null; };
     return sendJson(res, 200, { models: los.map((l) => ({ id: l.id, name: l.name, engine: l.engine, engineName: llama.byId(l.engine)?.name || l.engine,
-      status: s.loadout === l.id && s.state !== "stopped" ? s.state : null, vision: !!loadouts.visionOf(l.id) })) });
+      status: loadouts.isRemote(l.engine) ? remoteState(l) : s.loadout === l.id && s.state !== "stopped" ? s.state : null, vision: !!visionOf(l.id), ...(loadouts.isRemote(l.engine) ? { remote: true } : {}) })) });
   }
   try {
     const r = await fetch(`${llama.url()}/v1/models`, { signal: AbortSignal.timeout(3000) });
@@ -482,9 +564,10 @@ function updateChat(file, fn) {
 }
 // A tool may have written into a workspace (or anywhere): file lists are read again (watchers catch it on Windows and macOS).
 const runToolSeen = async (...a) => { try { return await runTool(...a); } finally { ws.invalidateFiles(); } };
-const runs = createRuns({ llama, runTool: runToolSeen, toolList, isEnabled, chatFile, updateChat, statusOf, modelState, visionOf, loadImage, keepImages, imagePathsIn, uploadPath, getConfig, nCtx, nSlots, samplingFor: loadouts.samplingFor, templateEffortOnly, templateInfo, oneAtATime: (model) => loadouts.isStrata(loadouts.get(model)?.engine), engineModel: (model) => (loadouts.isStrata(loadouts.get(model)?.engine) ? undefined : model), liveGen: (model) => loadouts.isStrata(loadouts.get(model)?.engine), ensureEngine, newSession: newSubSession,
+const runs = createRuns({ nameOf: (model) => loadouts.get(model)?.name || model, llama, runTool: runToolSeen, toolList, isEnabled, chatFile, updateChat, statusOf, modelState, visionOf, loadImage, keepImages, imagePathsIn, uploadPath, getConfig, nCtx, nSlots, samplingFor: loadouts.samplingFor, templateEffortOnly, templateInfo, oneAtATime: (model) => loadouts.isStrata(loadouts.get(model)?.engine), engineModel: (model) => { const rm = remoteOf(model); if (rm) return rm.model; return loadouts.isStrata(loadouts.get(model)?.engine) ? undefined : model; }, remoteOf, liveGen: (model) => loadouts.isStrata(loadouts.get(model)?.engine), ensureEngine, newSession: newSubSession,
   filesDirOf: (sid) => ws.filesDir(ws.workspaceOf(sid) || ws.DEFAULT), mcpCwd: (server) => mcp.cwdOf(server), mcpPaths: (server) => mcp.pathsMode(server),
-  memoryWs: (sid) => { const w = ws.workspaceOf(sid) || ws.DEFAULT; return ws.memoryOn(w) ? w : null; }, externalEngine: () => !!process.env.LLAMA_URL,
+  memoryWs: (sid) => { const w = ws.workspaceOf(sid) || ws.DEFAULT; return ws.memoryOn(w) ? w : null; },
+  externalEngine: () => !!process.env.LLAMA_URL,
   workspaceSessions: async (w) => (await ws.allSessions()).filter((x) => x.ws === w).map((x) => x.chat) });
 // A sub-agent's session (runs.js run_agent): in its main session's workspace, marked with parent so the sidebar hides it.
 async function newSubSession(parentId, data) {
@@ -555,8 +638,18 @@ async function handleEngines(req, res) {
   const body = async () => JSON.parse((await readBody(req)) || "{}");
   try {
     if (!a) {
-      if (req.method === "GET") { const j = await llama.list(); return sendJson(res, 200, { ...j, running: withEjecting(j.running) }); }
+      if (req.method === "GET") {
+        const j = await llama.list(), remote = j.engines.filter((e) => e.type === "openai");
+        if (remote.length) await Promise.race([Promise.all(remote.map((e) => checkRemote(e))), new Promise((r) => setTimeout(r, 1500))]); // a slow endpoint doesn't hold the page up
+        return sendJson(res, 200, { ...j, engines: j.engines.map((e) => (e.type === "openai" ? { ...e, remote: remoteView(e) } : e)), running: withEjecting(j.running) });
+      }
       if (req.method === "POST") return sendJson(res, 200, { engine: llama.add(await body()) });
+    }
+    if (a === "connect" && !b && req.method === "POST") { // {name, url, key}: a connected engine; saved even when it doesn't answer yet
+      const bd = await body(), e = llama.connect(bd);
+      if (typeof bd.key === "string" && bd.key.trim()) keys.set(e.id, bd.key);
+      await checkRemote(e, true);
+      return sendJson(res, 200, { engine: { ...e, remote: remoteView(e) } });
     }
     if (a === "options" && req.method === "PUT") { llama.setOptions(await body()); return sendJson(res, 200, await llama.list()); }
     if (a === "releases" && req.method === "GET") return sendJson(res, 200, await llama.releases());
@@ -582,10 +675,25 @@ async function handleEngines(req, res) {
       if (llama.current().engine === a) await unloadLoadout(null);
       return sendJson(res, 200, { job: await llama.updateStrata(a) });
     }
+    if (a && b === "models" && req.method === "GET" && llama.byId(a).type === "openai") { // the names a connected engine serves
+      const c = await checkRemote(llama.byId(a), new URL(req.url, "http://x").searchParams.has("fresh"));
+      const d = remoteDetails(a);
+      return sendJson(res, 200, { ok: c.ok, models: c.models || [], error: c.error || null, details: d?.models || {}, detailsAt: d?.at || null });
+    }
+    if (a && b === "models" && c === "refresh" && req.method === "POST" && llama.byId(a).type === "openai") { // the refresh icon: the list and its details again
+      const r = await checkRemote(llama.byId(a), true), d = remoteDetails(a);
+      return sendJson(res, 200, { ok: r.ok, models: r.models || [], error: r.error || null, details: d?.models || {}, detailsAt: d?.at || null });
+    }
     if (a && b === "catalog" && req.method === "GET") return sendJson(res, 200, await llama.strataCatalog(a, new URL(req.url, "http://x").searchParams.has("fresh")));
     if (a && !b) {
-      if (req.method === "PATCH") return sendJson(res, 200, { engine: llama.update(a, await body()) });
-      if (req.method === "DELETE") { if (llama.current().engine === a) await unloadLoadout(null); await llama.remove(a); return sendJson(res, 200, { ok: true }); }
+      if (req.method === "PATCH") {
+        const bd = await body(), e = llama.update(a, bd);
+        if (e.type !== "openai") return sendJson(res, 200, { engine: e });
+        if (typeof bd.key === "string") keys.set(a, bd.key); // "" removes it; leaving the field out keeps it
+        remoteChecks.delete(a); await checkRemote(e, true);
+        return sendJson(res, 200, { engine: { ...e, remote: remoteView(e) } });
+      }
+      if (req.method === "DELETE") { if (llama.current().engine === a) await unloadLoadout(null); await llama.remove(a); keys.remove(a); remoteChecks.delete(a); try { fs.unlinkSync(detailsFile(a)); } catch {} return sendJson(res, 200, { ok: true }); }
     }
     sendJson(res, 405, { error: "Method not allowed" });
   } catch (e) {
@@ -736,6 +844,7 @@ async function handleWorkspaces(req, res) {
 // ---- Context size of a loaded model (best effort; never triggers a load) ----
 // Only the running loadout can answer (a loadout's own process); anything else would report another model's numbers.
 async function modelProps(model, pick) {
+  if (remoteOf(model)) return null; // no /props there
   if (!process.env.LLAMA_URL && loadouts.get(model) && llama.current().loadout !== model) return null;
   for (const u of [`${llama.url()}/props`]) {
     try {
@@ -760,7 +869,10 @@ function strataCatalogNow() {
 const strataSetting = (model, key) => { const l = loadouts.get(model); return l && loadouts.isStrata(l.engine) ? Number(l.load?.[key]) || null : undefined; };
 const ctxPick = (j) => j.default_generation_settings?.n_ctx || j.n_ctx || j.default_generation_settings?.params?.n_ctx;
 async function nCtx(model) {
-  const n = await modelProps(model, ctxPick);
+  const rm = remoteOf(model);
+  if (rm) return rm.context || 131072; // its loadout's context (qqstudio run --context), else a common size: compaction needs one
+  const cap = Number(process.env.QQSTUDIO_CONTEXT) || 0; // qqstudio run --context on the loaded loadout: compact as if it were this small
+  const n0 = await modelProps(model, ctxPick), n = cap && n0 ? Math.min(cap, n0) : n0;
   return n || strataSetting(model, "ctx-size") || null;
 }
 // Parallel slots of the loaded model (llama-server --parallel); each keeps its own prompt cache.
@@ -784,8 +896,8 @@ async function templateEffortOnly(model) { return (await templateInfo(model)).ef
 // size in its settings (any engine; blank means the model's trained context, unknown until it loads).
 async function handleCtx(req, res) {
   const model = new URL(req.url, "http://x").searchParams.get("model") || "";
-  const live = await modelProps(model, ctxPick), l = loadouts.get(model);
-  sendJson(res, 200, { n_ctx: live || (l && Number(l.load?.["ctx-size"])) || null, exact: !!live });
+  const live = await modelProps(model, ctxPick), l = loadouts.get(model), rm = remoteOf(model);
+  sendJson(res, 200, { n_ctx: rm ? rm.context || 131072 : live || (l && Number(l.load?.["ctx-size"])) || null, exact: !!live });
 }
 
 // ---- MCP servers ----
@@ -819,7 +931,7 @@ const lazyInfo = () => ({ lazyAt: lazyTools.threshold(getConfig()), serverTokens
 const THINK_DEFAULTS = { budgets: { low: 1024, medium: 4096, high: 16384 }, message: "", effort: "medium", budget: "unlimited" };
 const EFFORTS = ["default", "off", "low", "medium", "high", "max"]; // "default" is shown as Auto (nothing sent)
 const BUDGETS = ["auto", "off", "low", "medium", "high", "unlimited"]; // low/medium/high: the caps in budgets
-const CONFIG_DEFAULTS = { modelsFolder: DATA.models, replyTokens: 16384, compactAt: 90, maskSecrets: true, lazyToolsAt: 3000, memoryTokens: 2000, midTurn: "steer" }; // memoryTokens: workspace memory cap; midTurn: what a message sent during a reply does (steer, queue or interrupt)
+const CONFIG_DEFAULTS = { modelsFolder: DATA.models, replyTokens: 16384, compactAt: 90, maskSecrets: true, lazyToolsAt: 3000, memoryTokens: 2000, midTurn: "steer", cwLimitMin: 0, cwLimitTokens: 0 }; // memoryTokens: workspace memory cap; midTurn: what a message sent during a reply does (steer, queue or interrupt)
 const AGENT_DEFAULTS = { maxActive: 1, reportWords: 300, instructions: "" }; // Settings > Agents // replyTokens: output cap per model call (0 = none); compactAt: % of the context window that triggers compaction (0 = off)
 function getConfig() {
   const c = DATA.readJson(DATA.config, {});
@@ -845,6 +957,10 @@ async function handleConfig(req, res) {
     }
     if ("compactAt" in patch) { const v = patch.compactAt === "" || patch.compactAt == null ? 0 : Math.round(Number(patch.compactAt)); if (Number.isFinite(v) && v >= 0 && v <= 99) cur.compactAt = v; }
     if (["steer", "queue", "interrupt"].includes(patch.midTurn)) cur.midTurn = patch.midTurn;
+    for (const [k, max] of [["cwLimitMin", 24 * 60], ["cwLimitTokens", 1e9]]) if (k in patch) { // Continuous Work's limits per task; blank/0 = none
+      const v = patch[k] === "" || patch[k] == null ? 0 : Math.round(Number(patch[k]));
+      if (Number.isFinite(v) && v >= 0) cur[k] = Math.min(v, max);
+    }
     if ("memoryTokens" in patch) { const v = Math.round(Number(patch.memoryTokens)); if (Number.isFinite(v) && v >= 200 && v <= 20000) cur.memoryTokens = v; }
     if ("lazyToolsAt" in patch) { const v = patch.lazyToolsAt === "" || patch.lazyToolsAt == null ? 0 : Math.round(Number(patch.lazyToolsAt)); if (Number.isFinite(v) && v >= 0) cur.lazyToolsAt = v; }
     if ("replyTokens" in patch) { const v = patch.replyTokens === "" || patch.replyTokens == null ? 0 : Math.round(Number(patch.replyTokens)); if (Number.isFinite(v) && v >= 0) cur.replyTokens = v; }
@@ -897,7 +1013,7 @@ async function handleChats(req, res) {
         if (!c) return null;
         if (typeof patch.title === "string") { c.title = patch.title.slice(0, 200); c.titled = true; } // the user's title: never replaced by an automatic one
         if (patch.unread === false) delete c.unread;
-        if (patch.mode === "manual" || patch.mode === "auto") c.mode = patch.mode;
+        if (["manual", "auto", "continuous"].includes(patch.mode)) c.mode = patch.mode;
         if (typeof patch.model === "string") c.model = patch.model;
         for (const k of ["skills", "mcp", "cats"]) if (patch[k] && typeof patch[k] === "object") c[k] = patch[k];
         if (Array.isArray(patch.loaded)) c.loaded = patch.loaded.filter((x) => typeof x === "string");

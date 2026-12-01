@@ -57,6 +57,19 @@ function clip(s) {
   return s.length > MAX_OUT ? s.slice(0, MAX_OUT) + `\n...[truncated, ${s.length - MAX_OUT} more chars]` : s;
 }
 
+// A command's output for the model: stdout and stderr each keep their start and end when long (a failed build or test
+// run puts its error at the end), within MAX_OUT in all. stderr gets room first, since errors usually go there.
+function cutMiddle(s, max) {
+  if (s.length <= max) return s;
+  const head = Math.floor(max * 0.3), tail = max - head;
+  return s.slice(0, head) + `\n...[${s.length - max} chars cut from the middle]...\n` + s.slice(-tail);
+}
+function cmdReport(code, stdout, stderr) {
+  const out = stdout || "", err = stderr || "";
+  const errMax = Math.max(6000, MAX_OUT - Math.min(out.length, 14000)), outMax = MAX_OUT - Math.min(err.length, errMax);
+  return `exit code: ${code}\n--- stdout ---\n${cutMiddle(out, outMax) || "(none)"}\n--- stderr ---\n${cutMiddle(err, errMax) || "(none)"}`;
+}
+
 function fmtSize(n) {
   if (n < 1024) return n + " B";
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
@@ -252,13 +265,14 @@ const impl = {
   fetch_url: (a) => web.fetch_url(a),
   download_file: (a) => web.download_file(a, resolvePath),
 
-  run_command({ command, cwd }) {
+  run_command({ command, cwd, timeout = 60 }) {
     if (!command) throw new Error("command is required");
     const dir = cwd ? resolvePath(cwd) : baseDir();
-    const report = (code, stdout, stderr) => clip(`exit code: ${code}\n--- stdout ---\n${stdout || "(none)"}\n--- stderr ---\n${stderr || "(none)"}`);
+    const secs = Math.min(Math.max(Number(timeout) || 60, 1), 600), ms = secs * 1000;
+    const report = cmdReport;
     if (process.platform === "win32") return new Promise((resolve) => {
-      exec(command, { cwd: dir, timeout: 60000, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
-        resolve(report(err ? (err.killed ? "killed (timeout 60s)" : err.code) : 0, stdout, stderr)));
+      exec(command, { cwd: dir, timeout: ms, maxBuffer: 10 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
+        resolve(report(err ? (err.killed ? `killed (timeout ${secs}s)` : err.code) : 0, stdout, stderr)));
     });
     // Linux/macOS: the shell runs in its own process group, so the timeout stops what it started too.
     return new Promise((resolve) => {
@@ -266,9 +280,9 @@ const impl = {
       let out = "", err = "", timedOut = false;
       const add = (which) => (d) => { if (out.length + err.length < 10 * 1024 * 1024) { if (which) err += d; else out += d; } };
       child.stdout.on("data", add(0)); child.stderr.on("data", add(1));
-      const timer = setTimeout(() => { timedOut = true; procTree.killTree(child.pid); }, 60000);
+      const timer = setTimeout(() => { timedOut = true; procTree.killTree(child.pid); }, ms);
       child.on("error", (e) => { clearTimeout(timer); resolve(report(e.code || 1, out, err || e.message)); });
-      child.on("close", (code, sig) => { clearTimeout(timer); resolve(report(timedOut ? "killed (timeout 60s)" : code ?? sig, out, err)); });
+      child.on("close", (code, sig) => { clearTimeout(timer); resolve(report(timedOut ? `killed (timeout ${secs}s)` : code ?? sig, out, err)); });
     });
   },
 
@@ -297,7 +311,7 @@ const impl = {
           (err, stdout, stderr) => resolve({ err, stdout, stderr })));
         if (r.err && r.err.code === "ENOENT") continue; // interpreter not installed under this name: try the next
         const codeOut = r.err ? (r.err.killed ? `killed (timeout ${ms / 1000}s)` : r.err.code) : 0;
-        return clip(`exit code: ${codeOut}\n--- stdout ---\n${r.stdout || "(none)"}\n--- stderr ---\n${r.stderr || "(none)"}`);
+        return cmdReport(codeOut, r.stdout, r.stderr);
       }
       return `ERROR: no ${lang} interpreter found on this computer.`;
     } finally { fs.unlink(file).catch(() => {}); }
@@ -309,7 +323,13 @@ const impl = {
     await new Promise((r) => setTimeout(r, 1500)); // early output (or an immediate failure) comes back with the start
     return `Started ${p.id} in the background.\n` + background.check(p.id) + `\n\nCheck it later with check_background {"id": "${p.id}"}; stop it with stop_background.`;
   },
-  check_background({ id, tail }) { return id ? background.check(id, tail) : background.list(); },
+  async check_background({ id, tail, wait }) {
+    if (!id) return background.list();
+    // wait: block (no model calls, no GPU) until the command finishes or the time is up; Stop ends the wait.
+    const secs = Math.min(Math.max(Number(wait) || 0, 0), 600);
+    if (secs) await background.waitFor(id, secs * 1000, ctx.getStore()?.signal);
+    return background.check(id, tail);
+  },
   stop_background({ id }) { if (!id) throw new Error("id is required"); return background.stop(id); },
 
   http_request: (a) => web.http_request(a),
@@ -434,7 +454,7 @@ const schemas = [
         multiple: { type: "boolean", description: "true if the user may pick several options" } }, required: ["question", "options"] } } },
       required: ["questions"] } },
   { name: "run_script", approval: true,
-    description: "Run a script given as text, saved to a temp file and run with its interpreter (no shell quoting to worry about). Use it for anything that needs code: calculations, data, images, file conversions. Returns the exit code, stdout and stderr. The user must approve.",
+    description: "Run a script given as text, saved to a temp file and run with its interpreter (no shell quoting to worry about). Use it for anything that needs code: calculations, data, images, file conversions. Returns the exit code, stdout and stderr (long output keeps its start and end). Each call starts fresh: nothing (folder changes, variables) carries over to the next. The user must approve.",
     parameters: { type: "object", properties: {
       language: { type: "string", enum: process.platform === "win32" ? ["python", "powershell", "node", "cmd"] : ["python", ...(procTree.onPath("pwsh") ? ["powershell"] : []), "node", "bash"], description: "Default python" },
       code: { type: "string", description: "The whole script" },
@@ -446,29 +466,31 @@ const schemas = [
       command: { type: "string", description: "The command line to run" },
       cwd: { type: "string", description: "Working folder (optional)" } }, required: ["command"] } },
   { name: "check_background", approval: false,
-    description: "Show what a background command printed since you last checked, and whether it is still running. Without an id, lists the background commands.",
+    description: "Show what a background command printed since you last checked, and whether it is still running. Without an id, lists the background commands. To wait for one to finish (a build, a test run), pass wait instead of checking again and again.",
     parameters: { type: "object", properties: {
       id: { type: "string", description: "The id run_background returned, e.g. bg1" },
+      wait: { type: "integer", description: "Seconds to wait for it to finish before answering (max 600); it answers as soon as it finishes" },
       tail: { type: "integer", description: "Instead of new output, the last N characters of output" } } } },
   { name: "stop_background", approval: false,
     description: "Stop a background command (and anything it started).",
     parameters: { type: "object", properties: { id: { type: "string", description: "The id run_background returned" } }, required: ["id"] } },
   { name: "run_command", approval: true,
-    description: "Run a shell command (cmd.exe on Windows) and return its output. 60s timeout. The user must approve.",
+    description: "Run a shell command (cmd.exe on Windows) and return its exit code and output (long output keeps its start and end). Each call starts fresh in the working folder: a cd or a variable set in one call doesn't carry over, so chain commands in one call or pass cwd. For jobs longer than the timeout, use run_background. The user must approve.",
     parameters: { type: "object", properties: {
       command: { type: "string", description: "The command line to run" },
-      cwd: { type: "string", description: "Working folder (optional)" } }, required: ["command"] } },
+      cwd: { type: "string", description: "Working folder (optional)" },
+      timeout: { type: "integer", description: "Seconds before it is stopped (default 60, max 600)" } }, required: ["command"] } },
 ];
 
 // Returns { text, images? }. Tools may return a string or { text, images }.
 const mcp = require("./mcp");
 
 // ctx.base: the session's workspace files folder (relative paths and the default working folder).
-async function runTool(name, args, { base } = {}) {
+async function runTool(name, args, { base, signal } = {}) {
   const fn = impl[name] || (mcp.has(name) ? (a) => mcp.callTool(name, a) : null);
   if (!fn) return { text: `ERROR: unknown tool "${name}". Available: ${Object.keys(impl).join(", ")}` };
   try {
-    const out = await ctx.run({ base: base || null }, () => fn(args || {}));
+    const out = await ctx.run({ base: base || null, signal: signal || null }, () => fn(args || {}));
     return out && typeof out === "object" && "text" in out ? out : { text: String(out) };
   } catch (e) { return { text: `ERROR: ${e.message}` }; }
 }

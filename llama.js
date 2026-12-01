@@ -212,7 +212,7 @@ const current = () => ({ loadout: up() ? cur.loadout : null, engine: up() ? cur.
 
 async function list() {
   const s = await status();
-  const out = data.engines.map((e) => ({ ...e, type: e.type || "llama.cpp", inUse: up() && s.engine === e.id, downloaded: e.type === "strata" || isInside(engineDir(e), e.exe), update: llamaUpdateOf(e) }));
+  const out = data.engines.map((e) => ({ ...e, type: e.type || "llama.cpp", inUse: up() && s.engine === e.id, downloaded: e.type === "strata" || (e.type !== "openai" && isInside(engineDir(e), e.exe)), update: llamaUpdateOf(e) }));
   return { engines: out, autostart: data.autostart, running: s, releasesAt: relLoad().value ? relLoad().at || null : null, jobs: [...jobs.values()].map(({ child, abort, ...j }) => j) };
 }
 
@@ -242,10 +242,27 @@ function add({ name, exe, backend = "", build = "" }) {
   save();
   return e;
 }
+// A connected engine (type "openai"): an OpenAI-compatible endpoint qqstudio talks to but doesn't run (a hosted model, a
+// router, LM Studio, Ollama, a llama-server elsewhere). Its API key is kept in keys.json (keys.js), not here.
+function cleanUrl(url) {
+  const u = String(url || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\/[^\s/]+/i.test(u)) throw Object.assign(new Error("The URL must start with http:// or https://, e.g. https://router.example.com/v1"), { status: 400 });
+  return u.replace(/^https?:/i, (m) => m.toLowerCase()); // "Http://…" (a phone keyboard's capital) shows as typed otherwise
+}
+function connect({ name, url }) {
+  const u = cleanUrl(url);
+  let host = u; try { host = new URL(u).host; } catch {}
+  name = String(name || "").trim().slice(0, 80) || host;
+  const e = { id: newId(name), name, type: "openai", url: u };
+  data.engines.push(e);
+  save();
+  return e;
+}
 function update(id, patch) {
   const e = byId(id);
   if (!e) throw Object.assign(new Error("No such engine"), { status: 404 });
   if (typeof patch.name === "string" && patch.name.trim()) e.name = patch.name.trim().slice(0, 80);
+  if (e.type === "openai" && typeof patch.url === "string") e.url = cleanUrl(patch.url);
   if (typeof patch.exe === "string" && patch.exe.trim()) e.exe = patch.exe.trim();
   if (Array.isArray(patch.extraArgs)) e.extraArgs = patch.extraArgs.map(String).filter(Boolean);
   save();
@@ -254,7 +271,7 @@ function update(id, patch) {
 async function remove(id) {
   const e = byId(id);
   if (!e) throw Object.assign(new Error("No such engine"), { status: 404 });
-  if (data.engines.length === 1) throw Object.assign(new Error("This is the only engine; add another one first"), { status: 400 });
+  if (e.type !== "openai" && data.engines.filter((x) => x.type !== "openai").length === 1) throw Object.assign(new Error("This is the only engine that runs models here; add another one first"), { status: 400 });
   if (cur.engine === id && cur.pid) await stop();
   data.engines = data.engines.filter((x) => x.id !== id);
   save();
@@ -1141,7 +1158,7 @@ async function init() {
 }
 
 module.exports = { setInUse,
-  init, launch, stop, status, current, list, log, url, add, update, remove, setOptions, releases, download, cancel, clearJobs, unzip, untar, extract, parseAsset, backendsOf, pickBackend, gpus,
+  init, launch, stop, status, current, list, log, url, add, connect, update, remove, setOptions, releases, download, cancel, clearJobs, unzip, untar, extract, parseAsset, backendsOf, pickBackend, gpus,
   strataRelease, downloadStrata, updateStrata, updateLlama, checkLlama, checkStrata, strataCatalog, strataCatalogCached, strataCatalogStale,
   byId, all: () => data.engines, defaultEngine, subcmd,
   settings: () => ({ autostart: data.autostart, last: data.last }),

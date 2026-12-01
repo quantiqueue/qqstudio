@@ -17,7 +17,12 @@ const index = new Map(); // session id -> workspace id
 
 const wsDir = (id) => (ID_RE.test(id || "") ? path.join(ROOT, id) : null);
 const sessionsDir = (id) => path.join(ROOT, id, "sessions");
-const filesDir = (id) => path.join(ROOT, id, "files");
+// A workspace's files folder: its own folder, or one it was given (workspace.json "dir", e.g. qqstudio run's task folder).
+const dirOf = new Map(); // id -> the given folder (or null), read once
+const filesDir = (id) => {
+  if (!dirOf.has(id)) { const m = DATA.readJson(metaFile(id), {}); dirOf.set(id, typeof m.dir === "string" && m.dir ? m.dir : null); }
+  return dirOf.get(id) || path.join(ROOT, id, "files");
+};
 const metaFile = (id) => path.join(ROOT, id, "workspace.json");
 const exists = (id) => !!wsDir(id) && fs.existsSync(metaFile(id));
 
@@ -63,7 +68,7 @@ function info(id) {
   if (sessSynced) for (const e of sessIndex.values()) { if (e.ws === id) sessions++; } // from the sessions index: no folder read
   else try { sessions = fs.readdirSync(sessionsDir(id)).filter((f) => f.endsWith(".json")).length; } catch {}
   return { id, name: m.name || id, description: m.description || "", created: m.created || 0, isDefault: id === DEFAULT, sessions, dir: filesDir(id),
-    memory: m.memory === true, memoryStats: m.memory === true ? memory.stats(id) : null };
+    memory: m.memory === true, memoryStats: m.memory === true ? memory.stats(id) : null};
 }
 // Workspace memory on? (read for every reply, so just the flag)
 function memoryOn(id) {
@@ -82,7 +87,11 @@ function create({ name, description, memory: mem }) {
   let id = /^[A-Za-z0-9]/.test(base) ? base : "w-" + base, n = 2;
   while (fs.existsSync(path.join(ROOT, id)) || id.toLowerCase() === DEFAULT.toLowerCase()) id = `${base}-${n++}`;
   ensure(id, name);
-  DATA.writeJson(metaFile(id), { name, description: String(description || "").slice(0, 4000), created: Date.now(), memory: mem === true });
+  const m = { name, description: String(description || "").slice(0, 4000), created: Date.now(), memory: mem === true };
+  const given = arguments[0] && arguments[0].dir; // a folder of its own (absolute, existing): files live there, not in the workspace
+  if (typeof given === "string" && path.isAbsolute(given) && fs.existsSync(given)) m.dir = given;
+  dirOf.delete(id);
+  DATA.writeJson(metaFile(id), m);
   return info(id);
 }
 function update(id, patch) {
@@ -96,6 +105,7 @@ function update(id, patch) {
   }
   if (typeof patch.description === "string") m.description = patch.description.slice(0, 4000);
   if (typeof patch.memory === "boolean") m.memory = patch.memory;
+  delete m.continuous; delete m.limitMin; delete m.limitTokens; // Continuous Work was a workspace setting before it became an approval mode
   DATA.writeJson(metaFile(id), m);
   return info(id);
 }
