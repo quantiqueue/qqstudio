@@ -88,7 +88,7 @@ qqstudio run --base-url http://127.0.0.1:11434/v1 --model qwen3.5:4b --context 3
 
 - **Where:** `--cwd <dir>` is the task's folder (default: the current one). `--instruction-file <file>` reads the task from a file.
 - **Model:** `--base-url <url> --model <name>` for an endpoint; its API key comes from `QQSTUDIO_API_KEY` or `OPENAI_API_KEY` (or `--api-key-env <NAME>`). `--effort`, `--context`, `--reply-tokens` and `--vision` set the rest.
-- **Limits:** `--limit-time <minutes>`, `--limit-tokens <n>`, `--limit-steps <n>`. None by default. `--no-web` and `--no-agents` leave those tools out.
+- **Limits:** `--limit-time <minutes>`, `--limit-tokens <n>`, `--limit-steps <n>`. None by default; the model is told at 75% and 90% of a limit. `--no-web` and `--no-agents` leave those tools out.
 - **Output:** the result as text, or one JSON event per line with `--json`. `--logs <dir>` keeps the session (`session.json`), each sub-agent's session (`subagent-<id>.json`), the events and the server log.
 - **Exit codes:** 0 done, 1 error, 2 stopped (a limit or Ctrl+C), 3 ended without marking the task complete.
 

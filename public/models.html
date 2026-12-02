@@ -502,7 +502,7 @@
     <h2 style="margin-top:28px; font-size:15px">Continuous Work</h2>
     <div class="srv">
       <div class="field"><label for="cwMin">Limit per task</label><input type="text" id="cwMin" inputmode="numeric" placeholder="none" style="max-width:70px"><span class="muted">minutes</span><input type="text" id="cwTok" inputmode="numeric" placeholder="none" style="max-width:80px"><span class="muted">thousand tokens</span><input type="text" id="cwSteps" inputmode="numeric" placeholder="none" style="max-width:70px"><span class="muted">steps</span></div>
-      <div class="muted" style="margin:-4px 0 10px 108px">For sessions whose tool approval is Continuous Work: a task stops when it has run this long, when the model has written this many tokens (prompt tokens don't count), or after this many steps (each answer from the model is a step). Its sub-agents count toward all three. Leave blank for no limit.</div>
+      <div class="muted" style="margin:-4px 0 10px 108px">For sessions whose tool approval is Continuous Work: a task stops when it has run this long, when the model has written this many tokens (prompt tokens don't count), or after this many steps (each answer from the model is a step). Its sub-agents count toward all three. The model is told when 75% and 90% of a limit is used, so it can finish in time. Leave blank for no limit.</div>
       <div style="margin-left:108px; display:flex; gap:10px; align-items:center"><button id="cwSave" class="load">Save</button><span class="muted" id="cwOut"></span></div>
     </div>
 
