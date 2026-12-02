@@ -1103,11 +1103,13 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     console.log(`[run] ${run.id} continuous work: nudged (${run.cwNudges}/2)`);
     return true;
   }
-  // Continuous Work's optional limits per task (the reply, its sub-agents included): time and generated tokens.
+  // Continuous Work's optional limits per task (the reply, its sub-agents included): time, generated tokens and steps
+  // (model calls that came back, counted on the main reply for it and its sub-agents).
   function limitHit(run) {
-    const root = run.parentRun || run, { limitMin, limitTokens } = run.cw;
+    const root = run.parentRun || run, { limitMin, limitTokens, limitSteps } = run.cw;
     if (limitMin && Date.now() - root.t0 >= limitMin * 60000) return `the task's time limit (${limitMin} min) was reached`;
     if (limitTokens && root.genDone + subTokens(root) >= limitTokens) return `the task's token limit (${limitTokens.toLocaleString("en-US")} generated tokens) was reached`;
+    if (limitSteps && (root.cwSteps || 0) >= limitSteps) return `the task's step limit (${limitSteps.toLocaleString("en-US")} steps) was reached`;
     return null;
   }
   async function todoNudge(run) {
@@ -1477,6 +1479,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         }
         const r = await step(run);
         run.cur = null;
+        if (run.cw && !r.retry && !r.failed) { const root = run.parentRun || run; root.cwSteps = (root.cwSteps || 0) + 1; } // the step limit's count
         if (r.retry) continue; // nothing kept from the unreadable attempt; the same step again
         run.interrupt = false; // an interrupt only cuts the step it arrived in; its message joins at the top of the loop
         // A step with only thinking (e.g. stopped mid-thought) is still saved, so the page closes it.
@@ -1632,7 +1635,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     // Continuous Work (the session's approval mode; a sub-agent follows its main session): nobody may be there to answer, so
     // no ask_user. Its limits per task come from Settings > Sessions.
     const cw = opts.parentRun ? opts.parentRun.cw : (body.mode || chat.mode) === "continuous"
-      ? { limitMin: Number(getConfig().cwLimitMin) || 0, limitTokens: Number(getConfig().cwLimitTokens) || 0 } : null;
+      ? { limitMin: Number(getConfig().cwLimitMin) || 0, limitTokens: Number(getConfig().cwLimitTokens) || 0, limitSteps: Number(getConfig().cwLimitSteps) || 0 } : null;
     if (cw) {
       const noAsk = (t) => t.function.name !== "ask_user";
       for (let i = tools.length - 1; i >= 0; i--) if (!noAsk(tools[i])) tools.splice(i, 1);

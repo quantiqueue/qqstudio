@@ -501,8 +501,8 @@
 
     <h2 style="margin-top:28px; font-size:15px">Continuous Work</h2>
     <div class="srv">
-      <div class="field"><label for="cwMin">Limit per task</label><input type="text" id="cwMin" inputmode="numeric" placeholder="none" style="max-width:70px"><span class="muted">minutes</span><input type="text" id="cwTok" inputmode="numeric" placeholder="none" style="max-width:80px"><span class="muted">thousand tokens</span></div>
-      <div class="muted" style="margin:-4px 0 10px 108px">For sessions whose tool approval is Continuous Work: a task stops when it has run this long, or when the model has written this many tokens (its sub-agents included; prompt tokens don't count). Leave blank for no limit.</div>
+      <div class="field"><label for="cwMin">Limit per task</label><input type="text" id="cwMin" inputmode="numeric" placeholder="none" style="max-width:70px"><span class="muted">minutes</span><input type="text" id="cwTok" inputmode="numeric" placeholder="none" style="max-width:80px"><span class="muted">thousand tokens</span><input type="text" id="cwSteps" inputmode="numeric" placeholder="none" style="max-width:70px"><span class="muted">steps</span></div>
+      <div class="muted" style="margin:-4px 0 10px 108px">For sessions whose tool approval is Continuous Work: a task stops when it has run this long, when the model has written this many tokens (prompt tokens don't count), or after this many steps (each answer from the model is a step). Its sub-agents count toward all three. Leave blank for no limit.</div>
       <div style="margin-left:108px; display:flex; gap:10px; align-items:center"><button id="cwSave" class="load">Save</button><span class="muted" id="cwOut"></span></div>
     </div>
 
@@ -1002,15 +1002,15 @@ $("defBudget").onchange = () => saveDefault({ budget: $("defBudget").value });
 fetch("/api/config").then((r) => r.json()).then((c) => {
   const t = c.thinking || { budgets: {} };
   showThinking(t); $("tbMsg").value = t.message || ""; $("replyTok").value = c.replyTokens || ""; $("compactAt").value = c.compactAt || ""; $("memTok").value = c.memoryTokens || ""; $("maskSecrets").checked = c.maskSecrets !== false; $("midTurn").value = c.midTurn || "steer";
-  $("cwMin").value = c.cwLimitMin || ""; $("cwTok").value = c.cwLimitTokens ? Math.round(c.cwLimitTokens / 1000) : "";
+  $("cwMin").value = c.cwLimitMin || ""; $("cwTok").value = c.cwLimitTokens ? Math.round(c.cwLimitTokens / 1000) : ""; $("cwSteps").value = c.cwLimitSteps || "";
 }).catch(() => {});
 $("cwSave").onclick = async () => {
   const num = (v) => { v = v.trim(); return v === "" ? 0 : Math.round(Number(v)); };
-  const min = num($("cwMin").value), tok = num($("cwTok").value);
-  if (!Number.isFinite(min) || min < 0 || !Number.isFinite(tok) || tok < 0) { $("cwOut").textContent = "Numbers only, or blank"; return; }
-  const r = await fetch("/api/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwLimitMin: min, cwLimitTokens: tok * 1000 }) }).catch(() => null);
+  const min = num($("cwMin").value), tok = num($("cwTok").value), steps = num($("cwSteps").value);
+  if (![min, tok, steps].every((v) => Number.isFinite(v) && v >= 0)) { $("cwOut").textContent = "Numbers only, or blank"; return; }
+  const r = await fetch("/api/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwLimitMin: min, cwLimitTokens: tok * 1000, cwLimitSteps: steps }) }).catch(() => null);
   const c = r && r.ok ? await r.json() : null;
-  if (c) { $("cwMin").value = c.cwLimitMin || ""; $("cwTok").value = c.cwLimitTokens ? Math.round(c.cwLimitTokens / 1000) : ""; }
+  if (c) { $("cwMin").value = c.cwLimitMin || ""; $("cwTok").value = c.cwLimitTokens ? Math.round(c.cwLimitTokens / 1000) : ""; $("cwSteps").value = c.cwLimitSteps || ""; }
   $("cwOut").textContent = c ? "Saved" : "Error";
   setTimeout(() => ($("cwOut").textContent = ""), 1500);
 };

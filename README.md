@@ -64,7 +64,7 @@ No admin rights and nothing to install first: it uses your Node.js if it's 18 or
 - **Sub-agents** take separate pieces of work and report back. Past the limit they wait their turn instead of failing.
 - **MCP servers** (stdio and Streamable HTTP, in the Claude Desktop `mcp.json` format) and **skills** (`SKILL.md` folders).
 - **Thinking** is shown in folds, with effort and thinking budgets per session. Long sessions are compacted, messages you send during a reply can steer it, wait for it to finish or interrupt it, and secrets in tool results are masked before they're saved.
-- **Tool approval per session:** **Manual** asks before tools marked Ask first, **Auto** runs them without asking, and **Continuous Work** keeps going until the task is done: no approvals, no questions, and the model checks its result and marks the task complete. You can still steer it with messages, and optional limits per task (minutes or tokens) are in Settings → Sessions.
+- **Tool approval per session:** **Manual** asks before tools marked Ask first, **Auto** runs them without asking, and **Continuous Work** keeps going until the task is done: no approvals, no questions, and the model checks its result and marks the task complete. You can still steer it with messages, and optional limits per task (minutes, tokens or steps) are in Settings → Sessions.
 - **Guards** warn about a model that loops and stop one that repeats the same tool call.
 
 ### Workspaces and memory
@@ -88,8 +88,8 @@ qqstudio run --base-url http://127.0.0.1:11434/v1 --model qwen3.5:4b --context 3
 
 - **Where:** `--cwd <dir>` is the task's folder (default: the current one). `--instruction-file <file>` reads the task from a file.
 - **Model:** `--base-url <url> --model <name>` for an endpoint; its API key comes from `QQSTUDIO_API_KEY` or `OPENAI_API_KEY` (or `--api-key-env <NAME>`). `--effort`, `--context`, `--reply-tokens` and `--vision` set the rest.
-- **Limits:** `--limit-time <minutes>`, `--limit-tokens <n>`. `--no-web` and `--no-agents` leave those tools out.
-- **Output:** the result as text, or one JSON event per line with `--json`. `--logs <dir>` keeps the session, its events and the server log.
+- **Limits:** `--limit-time <minutes>`, `--limit-tokens <n>`, `--limit-steps <n>`. None by default. `--no-web` and `--no-agents` leave those tools out.
+- **Output:** the result as text, or one JSON event per line with `--json`. `--logs <dir>` keeps the session (`session.json`), each sub-agent's session (`subagent-<id>.json`), the events and the server log.
 - **Exit codes:** 0 done, 1 error, 2 stopped (a limit or Ctrl+C), 3 ended without marking the task complete.
 
 `qqstudio run --help` lists everything. The `bench/` folder has an agent for Harbor, to run benchmarks like Terminal-Bench with qqstudio.
