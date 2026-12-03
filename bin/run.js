@@ -109,11 +109,15 @@ function systemPrompt(names, dir) {
     lines.push(`You can ${w.join(", ")}. Use them for anything current or that you are unsure about, and mention the URLs you used.`);
   }
   if (on.has("edit_file")) lines.push("To change part of a file, use edit_file rather than rewriting the whole file.");
-  if (on.has("run_script")) lines.push("For anything that needs code (calculations, data, images, converting files), write it as a script with run_script instead of quoting it into run_command.");
+  // The shell's place by OS: cmd.exe quoting trips models up, so on Windows code goes through run_script; bash/zsh is where
+  // models work best, so elsewhere the shell is the main tool and run_script is for longer code.
+  if (on.has("run_script")) lines.push(win ? "For anything that needs code (calculations, data, images, converting files), write it as a script with run_script instead of quoting it into run_command."
+    : "For longer code (more than a few lines), write it as a script with run_script.");
   if (on.has("run_background")) lines.push("Start long-running commands (dev servers, builds) with run_background, then check them with check_background.");
   if (on.has("run_agent")) lines.push("You can hand a separate, self-contained piece of work to a sub-agent with run_agent; it works in the background and its report arrives in this conversation by itself.");
   if (on.has("todo")) lines.push("For work with several steps, keep a task list with todo and update it as you go.");
-  if (on.has("run_command")) lines.push(`You can run ${win ? "cmd.exe" : "shell"} commands with run_command; use it when no specific tool fits.`);
+  if (on.has("run_command")) lines.push(win ? "You can run cmd.exe commands with run_command; use it when no specific tool fits."
+    : "Use the shell (run_command) as your main way to explore, build, run and test: ls, grep, find, git, the package manager, the project's own build and test commands.");
   lines.push("Only use the tools listed to you. Never say you cannot do something a tool can do.");
   lines.push("If a tool returns an error, read it and try a corrected call.");
   lines.push("When you make something that can be checked (code you can run, a project with tests), check it before saying it's done.");

@@ -1197,11 +1197,15 @@ function systemPrompt(specs = activeTools(), pinned = [], deferred = deferredGro
   }
   if (on.has("ask_user")) lines.push("Before a big task that leaves real choices open, ask the user with ask_user (once, all questions together); for anything else, just proceed.");
   if (on.has("edit_file")) lines.push("To change part of a file, use edit_file rather than rewriting the whole file.");
-  if (on.has("run_script")) lines.push("For anything that needs code (calculations, data, images, converting files), write it as a script with run_script instead of quoting it into run_command.");
+  // The shell's place by OS: cmd.exe quoting trips models up, so on Windows code goes through run_script; bash/zsh is where
+  // models work best, so elsewhere the shell is the main tool and run_script is for longer code.
+  if (on.has("run_script")) lines.push(win ? "For anything that needs code (calculations, data, images, converting files), write it as a script with run_script instead of quoting it into run_command."
+    : "For longer code (more than a few lines), write it as a script with run_script.");
   if (on.has("run_background")) lines.push("Start long-running commands (dev servers, builds) with run_background, then check them with check_background.");
   if (on.has("run_agent")) lines.push("You can hand a separate, self-contained piece of work to a sub-agent with run_agent; it works in the background and its report arrives in this conversation by itself.");
   if (on.has("todo")) lines.push("For work with several steps, keep a task list with todo and update it as you go.");
-  if (on.has("run_command")) lines.push(`You can run ${win ? "cmd.exe" : "shell"} commands with run_command; use it when no specific tool fits.`);
+  if (on.has("run_command")) lines.push(win ? "You can run cmd.exe commands with run_command; use it when no specific tool fits."
+    : "Use the shell (run_command) as your main way to explore, build, run and test: ls, grep, find, git, the package manager, the project's own build and test commands.");
   const servers = [...new Set(specs.filter((t) => t.server).map((t) => t.server))];
   if (servers.length) lines.push(`You also have tools from connected services: ${servers.join(", ")} (tool names start with the service name).`);
   if (on.size || deferred.length) {
