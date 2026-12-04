@@ -120,17 +120,22 @@ async function files(repo, folder) {
     .sort((a, b) => a.mmproj - b.mmproj || a.size - b.size);
 }
 
-async function startDownload({ repo, paths, folder, sizes = {} }) {
+// pinned: {path: {sha, size}} for files that aren't models but that Strata's catalog names as a model's needs (Qwen4's
+// tokenizer.json): set by the server from the catalog, saved under their own name beside the model.
+async function startDownload({ repo, paths, folder, sizes = {}, pinned = {} }) {
   if (!REPO_RX.test(repo || "")) throw new Error("Bad repo id");
   if (!folder) throw new Error("Models folder is required");
   if (!Array.isArray(paths) || !paths.length) throw new Error("No files given");
-  for (const p of paths) if (typeof p !== "string" || !GGUF_RX.test(p) || p.includes("..")) throw new Error(`Bad file: ${p}`);
+  for (const p of paths) if (typeof p !== "string" || !(GGUF_RX.test(p) || pinned[p]) || p.includes("..") || p.startsWith("/")) throw new Error(`Bad file: ${p}`);
   const dir = targetDir(path.resolve(folder), repo);
+  const models = paths.filter((p) => !pinned[p]);
   // Saved names depend on the whole repo (same-name files in other folders): the listing the page showed, else a fresh one
   const t = trees.get(repo);
-  const fresh = t && Date.now() - t.at < 30 * 60 * 1000 && paths.every((p) => t.paths.includes(p));
-  const names = saveNames(fresh ? t.paths : (await tree(repo)).map((f) => f.path));
-  const shas = trees.get(repo)?.shas || {};
+  const fresh = t && Date.now() - t.at < 30 * 60 * 1000 && models.every((p) => t.paths.includes(p));
+  const names = models.length ? saveNames(fresh ? t.paths : (await tree(repo)).map((f) => f.path)) : new Map();
+  for (const p of paths) if (pinned[p]) names.set(p, path.posix.basename(p));
+  const shas = { ...(trees.get(repo)?.shas || {}), ...Object.fromEntries(Object.entries(pinned).map(([p, x]) => [p, x.sha])) };
+  for (const [p, x] of Object.entries(pinned)) if (x.size && !sizes[p]) sizes[p] = x.size;
   const created = [];
   for (const p of paths) {
     const file = names.get(p);
@@ -166,6 +171,7 @@ async function runJob(job) {
     job.done = start;
     let lastT = Date.now(), lastB = start;
     const src = Readable.fromWeb(r.body);
+    job.src = src; // Cancel ends this too: on Node 18 aborting the fetch doesn't end a body that's already streaming
     src.on("data", (c) => {
       job.done += c.length;
       const now = Date.now();
@@ -189,7 +195,7 @@ async function runJob(job) {
 
 function cancel(id) {
   const j = jobs.get(id);
-  if (j && j.status === "downloading") j.ac.abort();
+  if (j && j.status === "downloading") { j.ac.abort(); j.src?.destroy(); }
 }
 
 function clearFinished() {
@@ -197,7 +203,7 @@ function clearFinished() {
 }
 
 function list() {
-  return [...jobs.values()].map(({ ac, ...j }) => j).sort((a, b) => b.started - a.started);
+  return [...jobs.values()].map(({ ac, src, ...j }) => j).sort((a, b) => b.started - a.started);
 }
 
 module.exports = { search, files, startDownload, cancel, clearFinished, list, sourcesIn };

@@ -53,7 +53,7 @@ No admin rights and nothing to install first: it uses your Node.js if it's 18 or
 ### Engines and loadouts
 
 - **llama.cpp builds** for your system (Windows, Linux, macOS; x64 and arm64) and graphics card: CUDA, Vulkan, ROCm, SYCL, Metal or CPU. Each installed build checks for newer ones and updates in place, keeping its loadouts.
-- **Strata** runs Qwen3.8-Flash-Next and a few related models much faster than llama.cpp (about 4× on the same files in our tests: 59–70 tok/s instead of 15). It also runs Inkling 2 Mini (including its own `.strata` builds) and Qwen3.6-35B-A3B. qqstudio keeps its copy of Strata separate from a Strata app you installed yourself.
+- **Strata** runs Qwen3.8-Flash-Next and a few related models much faster than llama.cpp (about 4× on the same files in our tests: 59–70 tok/s instead of 15). It also runs Inkling 2 Mini (including its own `.strata` builds), Qwen3.6-35B-A3B and Qwen4-35B-A3B. qqstudio keeps its copy of Strata separate from a Strata app you installed yourself.
 - **Loadouts** hold everything model- or server-related: context size, GPU layers, KV cache, draft model, sampling and more, each with help text. Several loadouts can share a model, for example a long-context one and a fast one.
 - **Connected engines:** an OpenAI-compatible endpoint (a hosted model, a router like OpenRouter, Ollama, LM Studio, a llama-server on another computer). qqstudio only sends it requests: nothing to load or update. Its API key is kept in your data folder and never shown in full. **Settings → Models** lists what it serves, with a filter for long lists and, where the endpoint says, each model's context, picture input, tool support and price. Create Loadout fills those in for you.
 

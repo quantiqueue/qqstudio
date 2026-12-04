@@ -206,6 +206,7 @@ async function ensureEngine(model, phase, signal) {
       if (!sp) throw new Error(llama.byId(lo.engine) ? `The model for the loadout "${lo.name}" can't be found` : `The loadout "${lo.name}" has no engine; pick one in Settings > Loadouts`);
       const c = llama.current();
       if (c.loadout === lo.id && c.sig === sp.sig) break;
+      { const miss = loadouts.strataMissing(lo); if (miss.length) throw new Error(needsMsg(lo, miss)); }
       if (!busyCount()) {
         if (phase) phase(`Loading ${lo.name}`);
         console.log(`[loadouts] loading ${lo.name}${c.loadout && c.loadout !== lo.id ? ` (unloading ${loadouts.get(c.loadout)?.name || c.loadout})` : ""}`);
@@ -240,10 +241,13 @@ async function ensureEngine(model, phase, signal) {
   } catch (e) { release(); throw e; }
 }
 // Loads a loadout ahead of time (Load button, autostart). Refuses rather than waiting if a reply holds another one.
+// A Strata loadout whose model is missing a file Strata won't fetch for it (Qwen4's PLE table): said before Strata fails on it.
+const needsMsg = (lo, miss) => `${lo.name} needs ${miss.map((x) => x.file + (x.size ? ` (${x.size >= 1e9 ? (x.size / 1e9).toFixed(1) + " GB" : x.size >= 1e6 ? (x.size / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(x.size / 1e3)) + " KB"})` : "")).join(" and ")} beside its model, and Strata doesn't download it for a model file you give it. ${miss.some((x) => x.download) ? "Download it from the loadout's card in Settings > Loadouts." : "Put it in the model's folder."}`;
 async function preload(id) {
   const lo = loadouts.get(id);
   if (!lo) throw Object.assign(new Error("No such loadout"), { status: 404 });
   if (remoteOf(id)) return; // a connected engine: nothing to load
+  { const miss = loadouts.strataMissing(lo); if (miss.length) throw Object.assign(new Error(needsMsg(lo, miss)), { status: 409 }); }
   const c = llama.current(), sp = loadouts.spec(id);
   if (!sp) throw Object.assign(new Error(`The model for "${lo.name}" can't be found, or it has no engine`), { status: 400 });
   if (c.loadout === id && c.sig === sp.sig) return;
@@ -732,7 +736,8 @@ async function handleLoadouts(req, res) {
       return sendJson(res, 200, { loadouts: loadouts.list(), fields: loadouts.FIELDS, sampling: loadouts.SAMPLING, engines: engs,
         models: loadouts.localModels().map((m) => ({ name: m.name, label: m.label, mmproj: !!m.mmproj, size: m.size, maxCtx: loadouts.trainedContext(m.model), ...(m.strata ? { strata: true } : {}) })),
         external: (await externalModels()).map((m) => ({ name: m.name, external: true })), defaultCtx: loadouts.DEFAULT_CTX, running: withEjecting(await llama.status()),
-        strataFields: loadouts.STRATA_FIELDS, strataModels: (strataCatalogNow(), loadouts.strataModels().map((m) => m.name)) });
+        strataFields: loadouts.STRATA_FIELDS, strataModels: (strataCatalogNow(), loadouts.strataModels().map((m) => m.name)),
+        needs: Object.fromEntries(loadouts.list().map((l) => [l.id, loadouts.strataMissing(l)]).filter(([, v]) => v.length)) }); // files a Strata loadout can't start without
     }
     if (id && sub === "preview" && req.method === "GET") { const l = loadouts.get(id); if (!l) return sendJson(res, 404, { error: "No such loadout" }); return sendJson(res, 200, { cmd: loadouts.commandLine(l) }); }
     if (id && sub === "log" && req.method === "GET") { res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" }); return res.end(llama.log(id)); }
@@ -1057,7 +1062,10 @@ function modelFiles(m, all) {
     const prefix = first.slice(0, shard.index).toLowerCase();
     try { files = fs.readdirSync(dir).filter((n) => { const x = n.match(SHARD_RE); return x && x[2] === shard[2] && n.slice(0, x.index).toLowerCase() === prefix; }).map((n) => path.join(dir, n)); } catch {}
   }
-  if (m.mmproj && !all.some((o) => o !== m && path.dirname(o.model) === dir)) files.push(m.mmproj);
+  if (!all.some((o) => o !== m && path.dirname(o.model) === dir)) { // alone in its folder: what's there for it goes with it
+    if (m.mmproj) files.push(m.mmproj);
+    try { for (const n of fs.readdirSync(dir)) { const f = path.join(dir, n); if (!files.includes(f) && loadouts.strataExtraFile(f)) files.push(f); } } catch {} // a PLE table, an MTP drafter
+  }
   const size = files.reduce((t, f) => { try { return t + fs.statSync(f).size; } catch { return t; } }, 0);
   return { files, size };
 }
@@ -1066,7 +1074,8 @@ async function handleLocalModels(req, res) {
   const all = presets.list(root);
   const off = presets.visionOff();
   if (req.method === "GET" && req.url === "/api/models/local")
-    return sendJson(res, 200, { folder: root, models: all.map((m) => ({ id: m.name, path: m.model, mmproj: !!m.mmproj, ...(m.strata ? { strata: true } : {}), vision: !!m.mmproj && !off.has(m.name), ...modelFiles(m, all) })) });
+    return sendJson(res, 200, { folder: root, models: all.map((m) => { const miss = loadouts.strataCompanions({ model: m.name }, all).missing;
+      return { id: m.name, path: m.model, mmproj: !!m.mmproj, ...(m.strata ? { strata: true } : {}), vision: !!m.mmproj && !off.has(m.name), ...modelFiles(m, all), ...(miss.length ? { needs: miss } : {}) }; }) });
   if (req.method === "POST" && req.url === "/api/models/vision") {
     let b; try { b = JSON.parse(await readBody(req)); } catch { return sendJson(res, 400, { error: "Invalid JSON" }); }
     const m = all.find((x) => x.name === b.id);
@@ -1125,7 +1134,11 @@ async function handleHf(req, res) {
       return sendJson(res, 200, { files: (await hf.files(repo, u.searchParams.get("folder"))).map((g) => { const t = loadouts.strataFiles(repo, g); delete g.sizes; delete g.shas; return t ? { ...g, strata: t } : g; }) });
     }
     if (req.method === "GET" && u.pathname === "/api/hf/downloads") return sendJson(res, 200, { jobs: hf.list() });
-    if (req.method === "POST" && u.pathname === "/api/hf/download") return sendJson(res, 200, { ids: await hf.startDownload(JSON.parse(await readBody(req))) });
+    if (req.method === "POST" && u.pathname === "/api/hf/download") {
+      const b = JSON.parse(await readBody(req));
+      b.pinned = Array.isArray(b.paths) ? loadouts.strataPinnedFor(b.repo, b.paths) : {}; // a model's needed non-model file (Qwen4's tokenizer.json), from Strata's catalog only
+      return sendJson(res, 200, { ids: await hf.startDownload(b) });
+    }
     if (req.method === "POST" && u.pathname === "/api/hf/cancel") { hf.cancel(JSON.parse(await readBody(req)).id); return sendJson(res, 200, { ok: true }); }
     if (req.method === "POST" && u.pathname === "/api/hf/clear") { hf.clearFinished(); return sendJson(res, 200, { ok: true }); }
     if (req.method === "GET" && u.pathname === "/api/hf/presets") return sendJson(res, 200, presets.info(u.searchParams.get("folder")));
