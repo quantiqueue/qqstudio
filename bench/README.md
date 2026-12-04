@@ -43,14 +43,18 @@ Everything else is read from `--ae NAME=value`, the agent's extra env, or the en
 | `QQ_REPLY_TOKENS` | The output cap per model call (`--reply-tokens`). |
 | `QQ_VISION=1` | The model reads pictures (`--vision`). |
 | `QQ_WEB=1` | Keep the web tools. They're off by default. |
-| `QQ_LIMIT_TIME`, `QQ_LIMIT_TOKENS` | Per-task limits: minutes, generated tokens (`--limit-time`, `--limit-tokens`). |
+| `QQ_LIMIT_TIME`, `QQ_LIMIT_TOKENS`, `QQ_LIMIT_STEPS` | Per-task limits: minutes, generated tokens, steps (`--limit-time`, `--limit-tokens`, `--limit-steps`). |
 | `QQ_TARBALL` | A local `qqstudio.tar.gz` to install instead of a release (unreleased builds; no checksum). |
 
 ## What it leaves in the logs
 
+- `/logs/agent/trajectory.json`: the run as an [ATIF](https://docs.harborframework.com/agents/atif) trajectory
+  (ATIF-v1.7), with each sub-agent's trajectory embedded. `qqstudio_atif.py` builds it; it also runs on its own:
+  `python3 qqstudio_atif.py <logs dir> -o trajectory.json`.
 - `/logs/agent/qqstudio.jsonl`: one JSON event per line (`start`, `step`, `tool_result`, `complete`, `done`, …).
 - `/logs/agent/qq/session.json`: the transcript (OpenAI chat messages; `_usage` on each assistant message
   holds the engine's token counts), rewritten after every step so a timeout still leaves it.
+- `/logs/agent/qq/subagent-<id>.json`: each sub-agent's session, the same way.
 - `/logs/agent/qq/events.jsonl` and `qqstudio.log`: the same events, and qqstudio's own log.
 
 Exit codes of `qqstudio run`: 0 task complete, 1 error, 2 stopped (a limit or a signal), 3 the model stopped

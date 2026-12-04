@@ -4,7 +4,8 @@ Use: harbor run -d terminal-bench/terminal-bench-2-1 --agent-import-path qqstudi
        -m <provider>/<model> [--agent-kwarg version=0.2.0] [--ae NAME=value ...]
 
 In the task container it installs a pinned Node.js and a qqstudio release archive, checks the archive against
-the release's SHA256SUMS, and runs one task against an OpenAI-compatible endpoint. See README.md beside this file.
+the release's SHA256SUMS, and runs one task against an OpenAI-compatible endpoint. Afterwards it writes the ATIF
+trajectory (trajectory.json in the agent's logs; qqstudio_atif.py beside this file). See README.md beside this file.
 
 Version: Harbor's agent version (--agent-kwarg version=X.Y.Z), else QQ_VERSION, else the latest release (the
 version that ran is recorded either way). Settings, read from --ae / the agent's extra env / the host environment:
@@ -16,16 +17,21 @@ version that ran is recorded either way). Settings, read from --ae / the agent's
   QQ_REPLY_TOKENS    output cap per model call                  -> --reply-tokens
   QQ_VISION=1        the model takes pictures                   -> --vision
   QQ_WEB=1           keep the web tools (default: --no-web)
-  QQ_LIMIT_TIME, QQ_LIMIT_TOKENS  per-task limits (minutes, generated tokens) -> --limit-time / --limit-tokens
+  QQ_LIMIT_TIME, QQ_LIMIT_TOKENS, QQ_LIMIT_STEPS  per-task limits (minutes, generated tokens, steps)
+                     -> --limit-time / --limit-tokens / --limit-steps
   QQ_TARBALL         a local qqstudio.tar.gz to install instead of a release (unreleased builds; no checksum)
 """
 import json
 import shlex
+import sys
 from pathlib import Path
 
 from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qqstudio_atif  # noqa: E402  (beside this file)
 
 NODE_VERSION = "22.12.0"
 REPO = "quantiqueue/qqstudio"
@@ -105,7 +111,7 @@ class QQStudioAgent(BaseInstalledAgent):
         if self._setting("QQ_VISION"):
             flags.append("--vision")
         for name, flag in (("QQ_EFFORT", "--effort"), ("QQ_CONTEXT", "--context"), ("QQ_REPLY_TOKENS", "--reply-tokens"),
-                           ("QQ_LIMIT_TIME", "--limit-time"), ("QQ_LIMIT_TOKENS", "--limit-tokens")):
+                           ("QQ_LIMIT_TIME", "--limit-time"), ("QQ_LIMIT_TOKENS", "--limit-tokens"), ("QQ_LIMIT_STEPS", "--limit-steps")):
             value = self._setting(name)
             if value:
                 flags += [flag, value]
@@ -122,6 +128,12 @@ class QQStudioAgent(BaseInstalledAgent):
         sess = self.logs_dir / "qq" / "session.json"
         if not sess.exists():
             return
+        try:  # the ATIF trajectory (sub-agents embedded); a failure here mustn't lose the token counts below
+            traj = qqstudio_atif.build(self.logs_dir / "qq")
+            if traj:
+                (self.logs_dir / "trajectory.json").write_text(json.dumps(traj, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        except Exception as e:
+            print(f"qqstudio: couldn't write trajectory.json: {e}", file=sys.stderr)
         try:
             msgs = json.loads(sess.read_text()).get("messages", [])
         except Exception:

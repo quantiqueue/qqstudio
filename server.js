@@ -931,7 +931,7 @@ const lazyInfo = () => ({ lazyAt: lazyTools.threshold(getConfig()), serverTokens
 const THINK_DEFAULTS = { budgets: { low: 1024, medium: 4096, high: 16384 }, message: "", effort: "medium", budget: "unlimited" };
 const EFFORTS = ["default", "off", "low", "medium", "high", "max"]; // "default" is shown as Auto (nothing sent)
 const BUDGETS = ["auto", "off", "low", "medium", "high", "unlimited"]; // low/medium/high: the caps in budgets
-const CONFIG_DEFAULTS = { modelsFolder: DATA.models, replyTokens: 16384, compactAt: 90, maskSecrets: true, lazyToolsAt: 3000, memoryTokens: 2000, midTurn: "steer", cwLimitMin: 0, cwLimitTokens: 0 }; // memoryTokens: workspace memory cap; midTurn: what a message sent during a reply does (steer, queue or interrupt)
+const CONFIG_DEFAULTS = { modelsFolder: DATA.models, replyTokens: 16384, compactAt: 90, maskSecrets: true, lazyToolsAt: 3000, memoryTokens: 2000, midTurn: "steer", cwLimitMin: 0, cwLimitTokens: 0, cwLimitSteps: 0 }; // memoryTokens: workspace memory cap; midTurn: what a message sent during a reply does (steer, queue or interrupt)
 const AGENT_DEFAULTS = { maxActive: 1, reportWords: 300, instructions: "" }; // Settings > Agents // replyTokens: output cap per model call (0 = none); compactAt: % of the context window that triggers compaction (0 = off)
 function getConfig() {
   const c = DATA.readJson(DATA.config, {});
@@ -957,7 +957,7 @@ async function handleConfig(req, res) {
     }
     if ("compactAt" in patch) { const v = patch.compactAt === "" || patch.compactAt == null ? 0 : Math.round(Number(patch.compactAt)); if (Number.isFinite(v) && v >= 0 && v <= 99) cur.compactAt = v; }
     if (["steer", "queue", "interrupt"].includes(patch.midTurn)) cur.midTurn = patch.midTurn;
-    for (const [k, max] of [["cwLimitMin", 24 * 60], ["cwLimitTokens", 1e9]]) if (k in patch) { // Continuous Work's limits per task; blank/0 = none
+    for (const [k, max] of [["cwLimitMin", 24 * 60], ["cwLimitTokens", 1e9], ["cwLimitSteps", 1e6]]) if (k in patch) { // Continuous Work's limits per task; blank/0 = none
       const v = patch[k] === "" || patch[k] == null ? 0 : Math.round(Number(patch[k]));
       if (Number.isFinite(v) && v >= 0) cur[k] = Math.min(v, max);
     }

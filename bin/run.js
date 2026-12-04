@@ -13,12 +13,14 @@ const HELP = [
   "",
   "Options:",
   "      --cwd <dir>             Working folder for the task (default: the current folder)",
-  "      --logs <dir>            Write session.json (after every step), events.jsonl and qqstudio.log there",
+  "      --logs <dir>            Write session.json (after every step), subagent-<id>.json per sub-agent,",
+  "                              events.jsonl and qqstudio.log there",
   "      --json                  One JSON event per line on stdout (default: the final summary as text)",
   "      --no-web                Leave out the web tools (web search, fetch, downloads, web APIs)",
   "      --no-agents             Leave out sub-agents",
   "      --limit-time <min>      Stop the task after this many minutes",
   "      --limit-tokens <n>      Stop the task after this many generated tokens",
+  "      --limit-steps <n>       Stop the task after this many steps (answers from the model, sub-agents included)",
   "      --instruction-file <p>  Read the task from a file",
   "      --base-url <url>        An OpenAI-compatible endpoint instead of the loaded loadout, e.g.",
   "                              https://router.example/v1 (needs --model)",
@@ -41,7 +43,7 @@ const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 function fail(msg, code = 1) { say("qqstudio run: " + msg); process.exit(code); }
 
 function parse(argv) {
-  const o = { cwd: process.cwd(), logs: null, json: false, web: true, agents: true, limitMin: 0, limitTokens: 0, file: null, baseUrl: null, model: null, keyEnv: null, effort: null, context: 0, replyTokens: 0, vision: false, task: "" };
+  const o = { cwd: process.cwd(), logs: null, json: false, web: true, agents: true, limitMin: 0, limitTokens: 0, limitSteps: 0, file: null, baseUrl: null, model: null, keyEnv: null, effort: null, context: 0, replyTokens: 0, vision: false, task: "" };
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i], val = null;
@@ -57,6 +59,7 @@ function parse(argv) {
       case "--no-agents": o.agents = false; break;
       case "--limit-time": o.limitMin = Number(next()) || 0; break;
       case "--limit-tokens": o.limitTokens = Number(next()) || 0; break;
+      case "--limit-steps": o.limitSteps = Number(next()) || 0; break;
       case "--instruction-file": o.file = path.resolve(next()); break;
       case "--base-url": o.baseUrl = next().replace(/\/+$/, ""); break;
       case "--model": o.model = next(); break;
@@ -106,11 +109,15 @@ function systemPrompt(names, dir) {
     lines.push(`You can ${w.join(", ")}. Use them for anything current or that you are unsure about, and mention the URLs you used.`);
   }
   if (on.has("edit_file")) lines.push("To change part of a file, use edit_file rather than rewriting the whole file.");
-  if (on.has("run_script")) lines.push("For anything that needs code (calculations, data, images, converting files), write it as a script with run_script instead of quoting it into run_command.");
+  // The shell's place by OS: cmd.exe quoting trips models up, so on Windows code goes through run_script; bash/zsh is where
+  // models work best, so elsewhere the shell is the main tool and run_script is for longer code.
+  if (on.has("run_script")) lines.push(win ? "For anything that needs code (calculations, data, images, converting files), write it as a script with run_script instead of quoting it into run_command."
+    : "For longer code (more than a few lines), write it as a script with run_script.");
   if (on.has("run_background")) lines.push("Start long-running commands (dev servers, builds) with run_background, then check them with check_background.");
   if (on.has("run_agent")) lines.push("You can hand a separate, self-contained piece of work to a sub-agent with run_agent; it works in the background and its report arrives in this conversation by itself.");
   if (on.has("todo")) lines.push("For work with several steps, keep a task list with todo and update it as you go.");
-  if (on.has("run_command")) lines.push(`You can run ${win ? "cmd.exe" : "shell"} commands with run_command; use it when no specific tool fits.`);
+  if (on.has("run_command")) lines.push(win ? "You can run cmd.exe commands with run_command; use it when no specific tool fits."
+    : "Use the shell (run_command) as your main way to explore, build, run and test: ls, grep, find, git, the package manager, the project's own build and test commands.");
   lines.push("Only use the tools listed to you. Never say you cannot do something a tool can do.");
   lines.push("If a tool returns an error, read it and try a corrected call.");
   lines.push("When you make something that can be checked (code you can run, a project with tests), check it before saying it's done.");
@@ -151,7 +158,7 @@ module.exports = async function run(argv) {
     if (entries.engine) fs.writeFileSync(path.join(home, "engines.json"), JSON.stringify({ engines: [entries.engine] }));
   }
   // Settings for this run: the reply limit (an endpoint without --reply-tokens gets none: 0 = no max_tokens).
-  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ replyTokens: o.replyTokens || (endpoint ? 0 : 16384), cwLimitMin: o.limitMin || 0, cwLimitTokens: o.limitTokens || 0 }));
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ replyTokens: o.replyTokens || (endpoint ? 0 : 16384), cwLimitMin: o.limitMin || 0, cwLimitTokens: o.limitTokens || 0, cwLimitSteps: o.limitSteps || 0 }));
   if (o.logs) fs.mkdirSync(o.logs, { recursive: true });
   const logFile = o.logs ? fs.openSync(path.join(o.logs, "qqstudio.log"), "a") : null;
   const toLog = (...a) => { if (logFile !== null) fs.writeSync(logFile, a.map((x) => (typeof x === "string" ? x : require("util").inspect(x))).join(" ") + "\n"); };
@@ -171,12 +178,22 @@ module.exports = async function run(argv) {
   };
   for (let i = 0; ; i++) { try { await api("/ping"); break; } catch { if (i > 100) fail("qqstudio's server didn't start"); await new Promise((r) => setTimeout(r, 100)); } }
 
-  let exitCode = 1, chatId = null, finished = false;
+  let exitCode = 1, chatId = null, wsId = null, finished = false;
   const cleanup = () => { try { fs.rmSync(home, { recursive: true, force: true }); } catch {} };
+  // --logs: the session, and each sub-agent's session as subagent-<id>.json (the workspace holds only this task's sessions;
+  // a sub-agent's has "parent": the session that started it). Rewritten as the run goes, so a timeout still leaves them.
   const writeSession = async () => {
     if (!o.logs || !chatId) return;
     try { const c = await api("/chats/" + chatId); fs.writeFileSync(path.join(o.logs, "session.json"), JSON.stringify(c, null, 1)); } catch {}
+    let files = [];
+    try { files = fs.readdirSync(path.join(home, "workspaces", wsId, "sessions")).filter((f) => f.endsWith(".json") && f !== chatId + ".json"); } catch {}
+    for (const f of files) {
+      const id = f.slice(0, -5);
+      try { const c = await api("/chats/" + id); if (c.parent) fs.writeFileSync(path.join(o.logs, "subagent-" + id + ".json"), JSON.stringify({ id, ...c }, null, 1)); } catch {}
+    }
   };
+  let subWritten = 0;
+  const writeSubs = () => { if (o.logs && Date.now() - subWritten > 2000) { subWritten = Date.now(); return writeSession(); } }; // sub-agents' progress, at most every 2 s
   const out = (ev) => {
     if (o.logs) fs.appendFileSync(path.join(o.logs, "events.jsonl"), JSON.stringify(ev) + "\n");
     if (o.json && !stdoutGone) process.stdout.write(JSON.stringify(ev) + "\n");
@@ -198,7 +215,7 @@ module.exports = async function run(argv) {
 
   try {
     const w = await api("/workspaces", { method: "POST", body: { name: "Headless", memory: false, dir: o.cwd } });
-    const ws = w.workspace;
+    const ws = w.workspace; wsId = ws.id;
     const t = await api("/tools");
     const seeing = endpoint ? o.vision : !!(lo && lo.loadout && lo.loadout.vision); // a model that reads pictures keeps show_image (to look at an image file)
     const tools = (t.tools || []).filter((x) => x.enabled && !x.server && (!LEFT_OUT.has(x.name) || (seeing && x.name === "show_image")) && (o.web || !WEB.has(x.name)) && (o.agents || !AGENTS.has(x.name)));
@@ -245,6 +262,7 @@ module.exports = async function run(argv) {
         else if (ev.type === "halted") { halted = ev.text; out({ type: "halted", text: ev.text }); }
         else if (ev.type === "failed") { failed = ev.text; out({ type: "error", text: ev.text }); }
         else if (ev.type === "notice") out({ type: "notice", text: ev.text });
+        else if (ev.type === "agent") await writeSubs();
         else if (ev.type === "loopwarn" && ev.on) out({ type: "loop_warning" });
         else if (ev.type === "done") {
           sawDone = true;

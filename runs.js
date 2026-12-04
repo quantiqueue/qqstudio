@@ -75,6 +75,10 @@ const CW_PROMPT = "\n\nContinuous Work is on in this workspace: the user may not
 const COMPLETE_SPEC = { type: "function", function: { name: "task_complete",
   description: "Call this when the whole task is done (and checked), with a short summary for the user. Don't call it to report progress or to ask something: keep working instead.",
   parameters: { type: "object", properties: { summary: { type: "string", description: "What you did and the result, in a few sentences" } }, required: ["summary"] } } };
+// Continuous Work's check before finishing: tools that change files, and tools that run something (which counts as checking).
+const CHANGES_FILES = new Set(["write_file", "edit_file", "move_file", "delete_file"]);
+const RUNS_THINGS = new Set(["run_command", "run_script", "run_background"]);
+const LIMIT_MARKS = [0.75, 0.9]; // Continuous Work: a note when a limit passes these shares
 const REPEAT_NOTE = "\n\n[Note from qqstudio, not the user: this is the same call with the same result 3 steps in a row. If you're waiting for a background command, use check_background with wait; otherwise try something different.]";
 
 module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chatFile, updateChat, statusOf, modelState = async () => null, visionOf, loadImage, keepImages = null, imagePathsIn, uploadPath, getConfig, nCtx, nSlots = async () => null, samplingFor = () => ({}), templateEffortOnly = async () => false, templateInfo = async () => ({ effortOnly: false, efforts: [] }), oneAtATime = () => false, engineModel = (m) => m, liveGen = () => false, ensureEngine = async () => {}, newSession = null, filesDirOf = () => null, mcpCwd = () => null, mcpPaths = () => "workspace", memoryWs = () => null, remoteOf = () => null, externalEngine = () => false, workspaceSessions = async () => [], nameOf = (m) => m }) {
@@ -1087,6 +1091,12 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
   // Once per reply, ask it to update the list (a hidden note, not shown as your message), then let it end.
   // Continuous Work: the model says the task is done; the reply ends after this step's tool results.
   function taskComplete(run, args) {
+    // Files changed since anything last ran: the result hasn't been run since. Asked once per reply; the second call counts.
+    if (run.changedSinceRun && !run.completeAsked) {
+      run.completeAsked = true;
+      console.log(`[run] ${run.id} continuous work: task_complete with files changed since the last command, asked to check first`);
+      return { status: "done", text: "Not marked complete yet: files were changed since the last command or script ran, so the result hasn't been run since. If it can be checked (run it, run its tests), check it now, then call task_complete again. If it can't be checked, call task_complete again now." };
+    }
     const summary = String(args.summary || args.text || "").trim().slice(0, 4000) || "(no summary)";
     run.completed = summary;
     emit(run, { type: "complete", summary });
@@ -1103,12 +1113,35 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     console.log(`[run] ${run.id} continuous work: nudged (${run.cwNudges}/2)`);
     return true;
   }
-  // Continuous Work's optional limits per task (the reply, its sub-agents included): time and generated tokens.
+  // Continuous Work's optional limits per task (the reply, its sub-agents included): time, generated tokens and steps
+  // (model calls that came back, counted on the main reply for it and its sub-agents).
   function limitHit(run) {
-    const root = run.parentRun || run, { limitMin, limitTokens } = run.cw;
+    const root = run.parentRun || run, { limitMin, limitTokens, limitSteps } = run.cw;
     if (limitMin && Date.now() - root.t0 >= limitMin * 60000) return `the task's time limit (${limitMin} min) was reached`;
     if (limitTokens && root.genDone + subTokens(root) >= limitTokens) return `the task's token limit (${limitTokens.toLocaleString("en-US")} generated tokens) was reached`;
+    if (limitSteps && (root.cwSteps || 0) >= limitSteps) return `the task's step limit (${limitSteps.toLocaleString("en-US")} steps) was reached`;
     return null;
+  }
+  // A note when a limit passes 75% and again at 90% (once each per reply), so the model leaves room to check its work and
+  // call task_complete before the task is stopped. It goes in a tool result: the prompt's top stays as it was.
+  function limitNote(run) {
+    const root = run.parentRun || run, { limitMin, limitTokens, limitSteps } = run.cw;
+    const used = [];
+    const mark = (key, share, text) => {
+      const m = [...LIMIT_MARKS].reverse().find((x) => share >= x);
+      if (!m || share >= 1) return;
+      run.cwMarks = run.cwMarks || new Set();
+      if (run.cwMarks.has(key + m)) return;
+      for (const x of LIMIT_MARKS) if (x <= m) run.cwMarks.add(key + x);
+      used.push(`${Math.floor(share * 100)}% of the task's ${text}`);
+    };
+    const fmt = (n) => n.toLocaleString("en-US");
+    if (limitMin) { const min = (Date.now() - root.t0) / 60000; mark("time", min / limitMin, `time limit (${Math.floor(min)} of ${limitMin} min)`); }
+    if (limitTokens) { const t = root.genDone + subTokens(root); mark("tokens", t / limitTokens, `token limit (${fmt(t)} of ${fmt(limitTokens)} generated tokens)`); }
+    if (limitSteps) { const s = root.cwSteps || 0; mark("steps", s / limitSteps, `step limit (${fmt(s)} of ${fmt(limitSteps)} steps)`); }
+    if (!used.length) return "";
+    console.log(`[run] ${run.id} continuous work: limit note (${used.join("; ")})`);
+    return `\n\n[Note from qqstudio, not the user: ${used.join("; ")} is used. The task stops when a limit is reached. Leave room to check your work and call task_complete before then.]`;
   }
   async function todoNudge(run) {
     if (run.todoNudged || run.parentRun || !(run.allowed.has("todo") || run.lazy.has("todo"))) return false;
@@ -1477,6 +1510,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
         }
         const r = await step(run);
         run.cur = null;
+        if (run.cw && !r.retry && !r.failed) { const root = run.parentRun || run; root.cwSteps = (root.cwSteps || 0) + 1; } // the step limit's count
         if (r.retry) continue; // nothing kept from the unreadable attempt; the same step again
         run.interrupt = false; // an interrupt only cuts the step it arrived in; its message joins at the top of the loop
         // A step with only thinking (e.g. stopped mid-thought) is still saved, so the page closes it.
@@ -1526,6 +1560,11 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           const busy = [...run.subs.values()].filter((x) => x.status === "running" || x.status === "pending");
           let real = tc.function.name;
           if (real === "call_tool") try { real = JSON.parse(tc.function.arguments || "{}").name || real; } catch {}
+          if (run.cw && !run.stopped) { // for the check before task_complete (a sub-agent's changes count for its main reply)
+            const root = run.parentRun || run, base = String(real).replace(/^[A-Za-z ]+__/, "");
+            if (CHANGES_FILES.has(base) && res.status === "done") root.changedSinceRun = true;
+            else if (RUNS_THINGS.has(base) && !["denied", "cancelled", "bad arguments"].includes(res.status)) root.changedSinceRun = false;
+          }
           const note = busy.length && !/(^|__)(run|check|message|stop)_agent$/i.test(real)
             ? `\n\n[${busy.map((x) => `${x.alias} "${x.title}"`).join(", ")} ${busy.length > 1 ? "are" : "is"} still running or pending. What ${busy.length > 1 ? "they make" : "it makes"} may not exist yet, and files with the same name may be left from an earlier attempt: don't use or show ${busy.length > 1 ? "their" : "its"} results until the report arrives here (end your turn to wait).]` : "";
           const tm = { role: "tool", tool_call_id: tc.id, content: res.text + note + (run.dropNote || ""), _status: res.status, _at: Date.now() };
@@ -1541,6 +1580,10 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
           run.tool = null;
           emit(run, { type: "tool_result", msg: tm });
           await save(run);
+        }
+        if (run.cw && !run.stopped && !run.completed) { // Continuous Work: nearing a limit
+          const ln = limitNote(run), lastT = ln && [...run.messages].reverse().find((m) => m.role === "tool");
+          if (lastT) { lastT.content += ln; await save(run); }
         }
         // The same calls with the same arguments giving the same results, 3 steps in a row: it's stuck.
         const k = JSON.stringify(sig);
@@ -1632,7 +1675,7 @@ module.exports = function createRuns({ llama, runTool, toolList, isEnabled, chat
     // Continuous Work (the session's approval mode; a sub-agent follows its main session): nobody may be there to answer, so
     // no ask_user. Its limits per task come from Settings > Sessions.
     const cw = opts.parentRun ? opts.parentRun.cw : (body.mode || chat.mode) === "continuous"
-      ? { limitMin: Number(getConfig().cwLimitMin) || 0, limitTokens: Number(getConfig().cwLimitTokens) || 0 } : null;
+      ? { limitMin: Number(getConfig().cwLimitMin) || 0, limitTokens: Number(getConfig().cwLimitTokens) || 0, limitSteps: Number(getConfig().cwLimitSteps) || 0 } : null;
     if (cw) {
       const noAsk = (t) => t.function.name !== "ask_user";
       for (let i = tools.length - 1; i >= 0; i--) if (!noAsk(tools[i])) tools.splice(i, 1);
