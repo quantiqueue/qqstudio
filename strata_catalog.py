@@ -39,6 +39,45 @@ def inkling_files(r) -> list:
     return out
 
 
+def own_module_files(mod, r) -> list:
+    """Families Strata keeps in a module of their own (strata_control/<x>_family.py) with the same helpers as Inkling's:
+    Qwen4-35B-A3B (0.1.74) and Ling-3.2-Air (0.1.73). A .strata build is one file from the family's download source
+    (data/<x>-sources.json), with the Vision shard and the MTP sidecar beside it as optional extras. Qwen4's Unsloth
+    GGUF quants (GGUF_QUANTS) are two shards from Unsloth's repo, with the repo's mmproj as the extra. Files Strata
+    fetches on its own at setup (Qwen4's PLE table, the Loop file) aren't listed: they're not what a loadout points at."""
+    import re
+    pin = lambda n: ([mod.size_of(n)] if mod.size_of(n) else [], [mod.sha256_of(n)] if mod.sha256_of(n) else [])
+    quants = getattr(mod, "GGUF_QUANTS", None) or {}
+    if r.model in quants:
+        files, remote = mod.gguf_files(r.model), mod.gguf_remote(r.model)
+        out = []
+        for role in ("shard1", "shard2", "mmproj"):
+            name, size, sha = files[role]
+            # shard 2 is the same bytes in every quant's folder: list this quant's own copy, matched by its hash
+            path = remote[role] if role != "shard2" else r.model + "/" + name.replace(mod.GGUF_BUILD, r.model)
+            e = {"repo": mod.GGUF_REPO, "path": path, "sizes": [size], "shas": [sha] if sha else [], "family": r.family, "model": r.model}
+            if role == "mmproj":
+                e["extra"] = "vision"
+            out.append(e)
+        return out
+    try:
+        srcs = mod.sources()
+    except Exception:                           # noqa: BLE001
+        srcs = []
+    m = next((x for x in (re.match(HF_BASE, s.get("base") or "") for s in srcs) if x), None)
+    if not m:
+        return []
+    repo, sub = m.group(1), (m.group(2).strip("/") + "/" if m.group(2).strip("/") else "")
+    name = mod.build_file(r.model)
+    sizes, shas = pin(name)
+    out = [{"repo": repo, "path": sub + name, "sizes": sizes, "shas": shas, "family": r.family, "model": r.model}]
+    for x, kind in ((getattr(mod, "VISION_FILE", None), "vision"), (getattr(mod, "MTP_FILE", None), "drafter")):
+        if x:
+            sizes, shas = pin(x)
+            out.append({"repo": repo, "path": sub + x, "sizes": sizes, "shas": shas, "family": r.family, "model": r.model, "extra": kind})
+    return out
+
+
 def own_path_files(setup, fam, r) -> list:
     """Qwen3.6-35B-A3B and the other own-path families (setup.OWN_PATH_FAMILIES, which Strata's model feed also fills): one GGUF
     per size, read in place by the engine, with the family's picture reader (mmproj) beside it as an optional extra. The names,
@@ -84,10 +123,20 @@ def main() -> int:
             import re
             setup = cat.strata.setup_module()
             own = getattr(setup, "OWN_PATH_FAMILIES", None) or {}
+            own_modules = {}                    # family -> its module, for the families Strata keeps in a module of their own
+            for mname in ("qwen4_family", "ling32_family"):
+                try:
+                    mod = __import__("strata_control." + mname, fromlist=[mname])
+                    own_modules[mod.FAMILY] = mod
+                except Exception as e:          # noqa: BLE001 - an older Control without it
+                    print(f"files: {mname}: {type(e).__name__}: {e}", file=sys.stderr)
             for r in cat.rows(hw):
               try:                              # one family that can't be read leaves the others' tags alone
                 if r.family == "inkling-2-mini":
                     files += inkling_files(r)
+                    continue
+                if r.family in own_modules:
+                    files += own_module_files(own_modules[r.family], r)
                     continue
                 if r.family in own:
                     files += own_path_files(setup, own[r.family], r)
