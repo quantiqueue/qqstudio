@@ -59,8 +59,11 @@ function scan(root, depth = 0, out = []) {
 // the folder changes (dircache.js). invalidate() is for qqstudio's own changes (downloads, deletes).
 const scans = require("./dircache").dirCache(listNow);
 const invalidate = () => scans.invalidate();
+// Files that are part of another model (set by loadouts.js from Strata's catalog: a PLE table, an MTP drafter) are left out.
+let hidden = null;
+const setHidden = (fn) => { hidden = fn; };
 function list(folder) {
-  return scans.get(path.resolve(folder)).map((m) => ({ ...m })); // callers may change their copies
+  return scans.get(path.resolve(folder)).filter((m) => { try { return !hidden || !hidden(m); } catch { return true; } }).map((m) => ({ ...m })); // callers may change their copies
 }
 // A size's name inside its file name (Qwen3.6-35B-A3B-UD-Q4_K_XL -> UD-Q4_K_XL), to tell apart two files of one repo folder.
 const QUANT = /[-_.]((?:UD-)?(?:I?Q\d\w*|TQ\d\w*|MXFP4\w*|BF16|F16|F32|SQ-\d+))$/i;
@@ -145,4 +148,4 @@ function info(folder) {
   return { file: PRESET_FILE, exists: mtime !== null, mtime, models: folder ? list(folder) : [] };
 }
 
-module.exports = { invalidate, generate, info, list, visionOff, setVision, parseIni };
+module.exports = { invalidate, generate, info, list, setHidden, visionOff, setVision, parseIni };

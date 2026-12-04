@@ -66,12 +66,12 @@ function strataIndex() {
   const e = strataEngine(), c = e && llama.strataCatalogCached(e.id);
   if (!c?.files?.length || !c.files[0].sizes) return null; // (an older list without sizes: refreshed by the server)
   if (strataIdx.at === c.at) return strataIdx;
-  const byPath = new Map(), byBase = new Map(), bySha = new Map(), sets = new Map(), rows = new Map();
+  const byPath = new Map(), byBase = new Map(), bySha = new Map(), sets = new Map(), rows = new Map(), xBase = new Map(); // xBase: extras by file name
   for (const r of c.rows || []) rows.set(r.family + "/" + r.model, r);
-  const extras = new Map(); // repo/path -> {repo, path, sizes, shas, extra: "vision"|"drafter"}: optional files beside a set, not part of it
+  const extras = new Map(); // repo/path -> {repo, path, sizes, shas, extra: "vision"|"drafter"|"ple"}: files beside a set, not part of it
   for (const f of c.files) {
     for (const h of f.shas || []) { if (!bySha.has(h)) bySha.set(h, []); bySha.get(h).push(f); } // the file's content: found wherever the uploader has moved or renamed it. One file can be in several sets (a shard several sizes share)
-    if (f.extra) { extras.set(f.repo + "/" + f.path, f); continue; }
+    if (f.extra) { extras.set(f.repo + "/" + f.path, f); xBase.set(path.posix.basename(f.path).toLowerCase(), f); continue; }
     const k = f.family + "/" + f.model;
     byPath.set(f.repo + "/" + f.path, f);
     byBase.set(path.posix.basename(f.path).toLowerCase(), f);
@@ -79,7 +79,7 @@ function strataIndex() {
     sets.get(k).push(f);
   }
   // owners: who publishes Strata's own .strata builds (strata-engine): a GGUF search doesn't find those repos, so search asks them too
-  strataIdx = { at: c.at, byPath, byBase, bySha, sets, rows, extras, repos: new Set(c.files.map((f) => f.repo)),
+  strataIdx = { at: c.at, byPath, byBase, bySha, sets, rows, extras, xBase, repos: new Set(c.files.map((f) => f.repo)),
     owners: [...new Set(c.files.filter((f) => STRATA_FILE.test(f.path)).map((f) => f.repo.split("/")[0]))] };
   return strataIdx;
 }
@@ -108,7 +108,7 @@ function strataFiles(repo, g) {
   if (!hits.length || hits.some((h) => !h)) return null;
   if (hits.some((h) => h.different)) return null;
   const x = hits.length === 1 && hits[0].fs.find((f) => f.extra);
-  if (x) return { extra: x.extra, title: x.extra === "vision" ? "Strata's picture reader" : "Strata's DSpark drafter", words: "" };
+  if (x) return { extra: x.extra, title: { vision: "Strata's picture reader", ple: "Strata's PLE table" }[x.extra] || (/\.strata$/i.test(x.path) ? "Strata's MTP drafter" : "Strata's DSpark drafter"), words: "" };
   // the one set that has every file of the group, and no more
   const key = (f) => f.family + "/" + f.model;
   const k = hits[0].fs.filter((f) => !f.extra).map(key).find((k) => (ix.sets.get(k) || []).length === hits.length && hits.every((h) => h.fs.some((f) => !f.extra && key(f) === k)));
@@ -143,6 +143,67 @@ function strataLocal(m) {
   return set.every((x) => here.has(x));
 }
 const strataModels = () => localModels().filter(strataLocal);
+// A file beside a model that only Strata reads as part of it (a PLE table, an MTP .strata drafter): not a model of its own on the
+// Models tab or in the pickers. The picture readers were already left out by name; DSpark .gguf drafters stay listed as before.
+function strataExtraFile(file) {
+  const ix = strataIndex();
+  if (!ix) return false;
+  const dir = path.dirname(file), name = path.basename(file);
+  if (!ix.xBase.has(name.toLowerCase())) return false; // by name first: this runs on every models listing (the disk is slow while Strata generates)
+  const src = require("./hf").sourcesIn(dir)[name];
+  const cand = src?.sha256 ? (ix.bySha.get(src.sha256) || []) : [ix.xBase.get(name.toLowerCase())]; // a recorded hash that isn't pinned: not Strata's file
+  return cand.some((f) => f.extra && (f.extra === "ple" || STRATA_FILE.test(f.path)));
+}
+presets.setHidden((m) => strataExtraFile(m.model));
+// Files a Strata loadout can't start without that Strata won't download for a model given as a file (--model-path): its catalog
+// row's `needs` (Qwen4-35B-A3B's PLE table: Q4 or Q8_0, Strata's fit rule for this PC). A `--ple q4|q8` in Other flags picks one;
+// otherwise a table already beside the model is passed as `--ple` (setup insists on its own pick), and only when neither is there
+// is the rule's pick missing. {args: flags to add, missing: [{what, file, size, repo, path, download}]}.
+function strataCompanions(l, models = localModels()) {
+  const out = { args: [], missing: [] };
+  const ix = strataIndex(), m = models.find((x) => x.name === l.model);
+  if (!ix || !m) return out;
+  const dir = path.dirname(m.model), sources = require("./hf").sourcesIn(dir);
+  const f = strataLocalFile(ix, dir, path.basename(m.model), sources);
+  const needs = (f && !f.extra && ix.rows.get(f.family + "/" + f.model)?.needs) || [];
+  const toks = tokens(l.other);
+  const here = (name) => {
+    const x = ix.xBase.get(name.toLowerCase());
+    try { const size = fs.statSync(path.join(dir, name)).size; return !x?.sizes?.length || x.sizes.includes(size); } catch { return false; }
+  };
+  const folder = modelsFolder();
+  for (const n of needs) {
+    if (n.files) { // files named directly (Qwen4's tokenizer): each beside the model or where Strata also looks, at its pinned size
+      const lack = n.files.filter((x) => !(n.dirs || [""]).some((d) => { try { return !x.size || fs.statSync(path.join(dir, d + x.file)).size === x.size; } catch { return false; } }));
+      if (lack.length) out.missing.push({ what: n.what, file: lack.length === 1 ? lack[0].file : `the ${n.what} (${lack.length} files)`, size: lack.reduce((t, x) => t + (x.size || 0), 0),
+        repo: n.repo, paths: lack.map((x) => x.path), download: path.resolve(folder, ...n.repo.split("/")) === path.resolve(dir) });
+      continue;
+    }
+    const choices = n.choices || {};
+    const i = toks.findIndex((t) => t === n.flag || t.startsWith(n.flag + "="));
+    const said = i < 0 ? "" : (toks[i].includes("=") ? toks[i].split("=")[1] : toks[i + 1] || "").toLowerCase();
+    let want = null;
+    if (said && choices[said]) { if (!here(choices[said])) want = choices[said]; }
+    else {
+      const have = Object.entries(choices).sort(([, a], [, b]) => (b === n.file) - (a === n.file)).find(([, name]) => here(name));
+      if (have) out.args.push(n.flag, have[0]); else want = n.file;
+    }
+    if (!want) continue;
+    const x = ix.xBase.get(want.toLowerCase()) || {};
+    out.missing.push({ what: n.what, file: want, size: x.sizes?.[0] || 0, repo: x.repo || "", paths: x.path ? [x.path] : [],
+      download: !!x.repo && path.resolve(folder, ...x.repo.split("/")) === path.resolve(dir) }); // Install Models saves into <models>/<repo>: offered only when that's beside the model
+  }
+  return out;
+}
+// The non-model files Install Models may download for a repo: the files Strata's catalog names as needs ({path: {sha, size}}).
+// Set by the server from the catalog, never taken from the request.
+function strataPinnedFor(repo, paths) {
+  const ix = strataIndex(), out = {};
+  if (!ix) return out;
+  for (const r of ix.rows.values()) for (const n of r.needs || []) if (n.repo === repo) for (const x of n.files || []) if (paths.includes(x.path)) out[x.path] = { sha: x.sha || "", size: x.size || 0 };
+  return out;
+}
+const strataMissing = (l) => (isStrata(l.engine) ? strataCompanions(l).missing : []);
 const isStrata = (engineId) => llama.byId(engineId)?.type === "strata";
 const isRemote = (engineId) => llama.byId(engineId)?.type === "openai"; // a connected engine: nothing to load, a model name it serves
 
@@ -406,6 +467,7 @@ function strataArgs(l, models) {
   a.push("--vision", l.vision === false ? "off" : load.reader || "on");
   if (load.drafting) a.push("--drafting", load.drafting);
   if (load.tune) a.push("--tune", load.tune);
+  a.push(...strataCompanions(l, models).args);
   a.push(...tokens(l.other));
   return a;
 }
@@ -521,4 +583,4 @@ function visionOf(id) {
   return !!(l.vision && m && m.mmproj);
 }
 
-module.exports = { FIELDS, STRATA_FIELDS, strataModels, strataRepo, strataOwners, strataFiles, isStrata, isRemote, SAMPLING, DEFAULT_CTX, trainedContext, list, get, create, update, remove, removeForModel, argsFor, spec, commandLine, cachedModels, fieldSupport, samplingFor, visionOf, localModels, load };
+module.exports = { FIELDS, STRATA_FIELDS, strataModels, strataMissing, strataCompanions, strataExtraFile, strataPinnedFor, strataRepo, strataOwners, strataFiles, isStrata, isRemote, SAMPLING, DEFAULT_CTX, trainedContext, list, get, create, update, remove, removeForModel, argsFor, spec, commandLine, cachedModels, fieldSupport, samplingFor, visionOf, localModels, load };

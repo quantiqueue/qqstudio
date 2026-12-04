@@ -44,7 +44,9 @@ def own_module_files(mod, r) -> list:
     Qwen4-35B-A3B (0.1.74) and Ling-3.2-Air (0.1.73). A .strata build is one file from the family's download source
     (data/<x>-sources.json), with the Vision shard and the MTP sidecar beside it as optional extras. Qwen4's Unsloth
     GGUF quants (GGUF_QUANTS) are two shards from Unsloth's repo, with the repo's mmproj as the extra. Files Strata
-    fetches on its own at setup (Qwen4's PLE table, the Loop file) aren't listed: they're not what a loadout points at."""
+    fetches itself when it downloads the model (Qwen4's PLE tables) are listed as extras too ("ple"): with your own file
+    (`--model-path`) Strata downloads nothing, so the table the PC's plan needs must be beside the model (see needs_of).
+    The Loop file isn't listed (off by default)."""
     import re
     pin = lambda n: ([mod.size_of(n)] if mod.size_of(n) else [], [mod.sha256_of(n)] if mod.sha256_of(n) else [])
     quants = getattr(mod, "GGUF_QUANTS", None) or {}
@@ -71,11 +73,45 @@ def own_module_files(mod, r) -> list:
     name = mod.build_file(r.model)
     sizes, shas = pin(name)
     out = [{"repo": repo, "path": sub + name, "sizes": sizes, "shas": shas, "family": r.family, "model": r.model}]
-    for x, kind in ((getattr(mod, "VISION_FILE", None), "vision"), (getattr(mod, "MTP_FILE", None), "drafter")):
+    xs = [(getattr(mod, "VISION_FILE", None), "vision"), (getattr(mod, "MTP_FILE", None), "drafter")]
+    xs += [(n, "ple") for n in (getattr(mod, "PLE_FILES", None) or {}).values()]
+    for x, kind in xs:
         if x:
             sizes, shas = pin(x)
             out.append({"repo": repo, "path": sub + x, "sizes": sizes, "shas": shas, "family": r.family, "model": r.model, "extra": kind})
     return out
+
+
+def needs_of(cat, hw, mod, r) -> list:
+    """Files a size can't start without that Strata won't fetch for a model you give it yourself (--model-path): for
+    Qwen4-35B-A3B's .strata builds, the PLE table and the tokenizer's four files (setup falls back to copies in its
+    tests/data/qwen4 for three of them, but the released Control has no tests folder; without them setup only warns
+    and the engine then stops). Which PLE table (Q4 or Q8_0) is Strata's own rule for this PC (qwen4_fit.advise, as
+    setup asks it); `--ple q4|q8` picks one instead. A need with `files` names them directly: {what, repo, dirs (where
+    Strata looks, relative to the model's folder), files: [{file, size, sha, path}]}. [] for every other size."""
+    import re
+    ple = getattr(mod, "PLE_FILES", None)
+    if not ple or r.model not in getattr(mod, "BUILDS", ()):
+        return []
+    out = []
+    tdir, pins = getattr(mod, "TOKENIZER_DIR", None), getattr(mod, "TOKENIZER_FILES", None) or {}
+    m = next((x for x in (re.match(HF_BASE, s.get("base") or "") for s in mod.sources()) if x), None)
+    if tdir and pins and m:
+        sub = m.group(2).strip("/") + "/" if m.group(2).strip("/") else ""
+        out.append({"what": "tokenizer", "repo": m.group(1), "dirs": ["", tdir + "/"],
+                    "files": [{"file": n, "size": p[0], "sha": p[1], "path": f"{sub}{tdir}/{n}"} for n, p in pins.items()]})
+    from strata_control import qwen4_fit
+    comp = cat.computer() if hasattr(cat, "computer") else None
+    gpus = list(hw.get("gpus") or [])
+    unified = any(g.get("unified_gb") for g in gpus)
+    vram = None if unified else (float(getattr(comp, "main_vram_gb", 0) or 0) or None)
+    ram = float(hw.get("ram_gb") or (gpus[0].get("unified_gb") if unified else 0) or 0)
+    try:
+        backend = cat.engine_backend()
+    except Exception:                           # noqa: BLE001
+        backend = "metal" if unified else None
+    pick = qwen4_fit.advise(vram, ram, unified=unified, build=r.model, backend=backend)["ple"]
+    return [{"what": "PLE table", "file": ple[pick], "flag": "--ple", "choices": {k.lower(): v for k, v in ple.items()}}] + out
 
 
 def own_path_files(setup, fam, r) -> list:
@@ -119,11 +155,11 @@ def main() -> int:
             "images": r.images, "installed": r.installed, "recommended": r.recommended,
         } for r in cat.rows(hw)]
         files = []                              # each size's exact files on Hugging Face: what qqstudio tags as "Strata"
+        own_modules = {}                        # family -> its module, for the families Strata keeps in a module of their own
         try:
             import re
             setup = cat.strata.setup_module()
             own = getattr(setup, "OWN_PATH_FAMILIES", None) or {}
-            own_modules = {}                    # family -> its module, for the families Strata keeps in a module of their own
             for mname in ("qwen4_family", "ling32_family"):
                 try:
                     mod = __import__("strata_control." + mname, fromlist=[mname])
@@ -164,6 +200,14 @@ def main() -> int:
         except Exception as e:                  # noqa: BLE001 - tags are a convenience; the list still shows
             files = []
             print(f"files: {type(e).__name__}: {e}", file=sys.stderr)
+        for row, r in zip(rows, cat.rows(hw)):
+            if r.family in own_modules:
+                try:
+                    need = needs_of(cat, hw, own_modules[r.family], r)
+                    if need:
+                        row["needs"] = need
+                except Exception as e:          # noqa: BLE001 - no note is better than a wrong one
+                    print(f"needs: {r.family} {r.model}: {type(e).__name__}: {e}", file=sys.stderr)
         try:
             computer = cat.computer().line()
         except Exception:                       # a label only

@@ -240,6 +240,9 @@
   /* "Show logs" under a loadout's summary opens its server log right under the card, like an accordion */
   .lo-card .lo-logs { display:inline-block; margin-top:4px; font-size:12px; color:var(--accent); cursor:pointer; background:none; border:none; padding:0; }
   .lo-card .lo-logs:hover { text-decoration:underline; }
+  .need { color:var(--amber); font-size:12px; margin-top:2px; } /* a file the model can't start without: waiting for you */
+  .need button { font-size:12px; color:var(--accent); cursor:pointer; background:none; border:none; padding:0; margin-left:6px; }
+  .need button:hover { text-decoration:underline; }
   .lo-logwrap { padding:0 14px 12px 33px; background:var(--panel); }
   pre.lo-log { margin:0; height:300px; overflow:auto; background:#0b0d11; border:1px solid var(--line); border-radius:8px; padding:8px 10px; font:11.5px/1.45 ui-monospace,Consolas,monospace; color:#b8bdca; white-space:pre-wrap; word-break:break-all; }
   .lo-card button.logsel { color:var(--muted); } .lo-card button.logsel.on { color:var(--text); border-color:var(--accent); }
@@ -843,6 +846,7 @@ function render() {
       };
     }
     if (m.path || lf) name.appendChild(el("div", "sub", (lf ? fmtBytes(lf.size) + " · " : "") + (m.path || lf.path)));
+    if (lf?.needs) needNote(name, lf.needs);
     if (busy.has(m.id) || (m.via && busy.has(m.via.id))) row.appendChild(el("span", "state", "working…")); // the dot shows loaded / loading / failed
 
     if (lf) {
@@ -1244,6 +1248,28 @@ function loSummary(l) {
   if (smp.length) parts.push(smp.join(" "));
   return parts.join(" · ");
 }
+// Files a Strata model can't start without that Strata won't download for it (Qwen4's PLE table): "Needs <file> (size)
+// beside the model", with Download when Install Models saves into the model's folder, or the download's progress.
+var dlLast = []; // the last /api/hf/downloads answer (pollDownloads)
+function needNote(box, needs) {
+  for (const x of needs || []) {
+    const d = box.appendChild(el("div", "need", `Needs ${x.file}${x.size ? ` (${fmtBytes(x.size)})` : ""} beside the model`));
+    d.title = `The ${x.what}: Strata reads it together with the model, and doesn't download it for a model file you give it.` + (x.download ? "" : ` Put it in the model's folder (on Hugging Face: ${x.repo} / ${x.paths.join(", ")}).`);
+    const jobs = dlLast.filter((j) => j.repo === x.repo && x.paths.includes(j.path) && j.status === "downloading");
+    if (jobs.length) { const t = jobs.reduce((a, j) => a + (j.total || 0), 0), dn = jobs.reduce((a, j) => a + j.done, 0); d.appendChild(document.createTextNode(` · downloading ${t ? Math.floor((dn / t) * 100) : 0}%`)); continue; }
+    if (!x.download) continue;
+    const b = d.appendChild(el("button", null, "Download")); b.type = "button";
+    b.title = `Download ${x.paths.join(", ")} from ${x.repo} into the model's folder`;
+    b.onclick = async () => {
+      b.disabled = true; b.textContent = "Starting…";
+      try {
+        const r = await fetch("/api/hf/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ repo: x.repo, paths: x.paths, folder: folder() }) });
+        const j = await r.json(); if (!r.ok) throw new Error(j.error);
+        pollDownloads();
+      } catch (err) { b.disabled = false; b.textContent = "Download"; $("status").textContent = err.message; }
+    };
+  }
+}
 function loRender() {
   $("loCount").textContent = loList.length ? `${loList.length} loadout${loList.length > 1 ? "s" : ""}` : "";
   const box = $("loList"); box.innerHTML = "";
@@ -1280,11 +1306,13 @@ function loRender() {
       continue;
     }
     if (st === "failed" && run.error) info.appendChild(el("div", "err-text", run.error));
+    const needs = loMeta?.needs?.[l.id];
+    needNote(info, needs);
     if (st === "loading" && run.progress?.text) info.appendChild(el("div", "sub lo-prog", run.progress.text + (run.progress.pct != null ? ` (${Math.floor(run.progress.pct)}%)` : "")));
     const open = loLogsOpen.has(l.id), links = info.appendChild(el("div", "lo-links"));
     // ejecting: "reply" | "memory" (waits for it, then ejects; Force Eject beside it) | "force" (ejecting now)
     const on = st === "loaded" || st === "loading", ej = on ? run.ejecting : null, waits = ej === "reply" || ej === "memory";
-    const ld = links.appendChild(el(waits ? "span" : "button", "lo-logs" + (ej === "force" ? " busy" : waits ? " lo-wait" : ""),
+    const ld = (needs?.length && !on ? document.createElement("span") : links).appendChild(el(waits ? "span" : "button", "lo-logs" + (ej === "force" ? " busy" : waits ? " lo-wait" : ""),
       ej === "reply" ? "Ejecting after the reply…" : ej === "memory" ? "Ejecting after memory is saved…" : ej ? "Ejecting…" : on ? "Eject Engine" : "Load Engine"));
     if (ej === "force") ld.disabled = true;
     if (waits) {
@@ -2045,8 +2073,9 @@ async function loadFiles(repo, box) {
       if (f.mmproj) line.appendChild(el("span", "tag vis", "vision projector"));
       if (f.parts > 1) line.appendChild(el("span", "tag", `${f.parts} parts`));
       const own = /\.strata$/i.test(f.name); // Strata's own format: no other engine reads it
-      if (f.strata?.extra) line.appendChild(el("span", "tag strata", f.strata.extra === "vision" ? "Strata · picture reader" : "Strata · drafter")).title =
-        f.strata.extra === "vision" ? "Lets a .strata model read pictures. Strata finds it beside the model file." : "Makes answers faster for the GGUF sizes on Strata. Strata finds it beside the model file.";
+      if (f.strata?.extra) line.appendChild(el("span", "tag strata", { vision: "Strata · picture reader", ple: "Strata · PLE table" }[f.strata.extra] || "Strata · drafter")).title =
+        { vision: "Lets a .strata model read pictures. Strata finds it beside the model file.",
+          ple: "A table Qwen4-35B-A3B's .strata builds need beside the model file (Q4 or Q8_0: the loadout card says which one this PC needs)." }[f.strata.extra] || "Makes answers faster on Strata. Strata finds it beside the model file.";
       else if (f.strata) line.appendChild(el("span", "tag strata", "Strata" + (f.strata.words ? " · " + f.strata.words : ""))).title =
         `${f.strata.title}: Strata can run ${own ? "this file (only Strata can: it's Strata's own format)" : "these files"}${f.strata.words ? ` (${f.strata.words} on this PC)` : ""}. Make a loadout with the Strata engine.`;
       else if (own) line.appendChild(el("span", "tag strata diff", "Strata only")).title = "Strata's own format: only the Strata engine reads it, and this Strata's catalog doesn't list this file.";
@@ -2075,6 +2104,10 @@ async function pollDownloads() {
   clearTimeout(dlTimer);
   let jobs = [];
   try { jobs = (await (await fetch("/api/hf/downloads")).json()).jobs; } catch {}
+  const needSig = (js) => js.filter((j) => j.status === "downloading").map((j) => j.repo + "/" + j.path + ":" + (j.total ? Math.floor((j.done / j.total) * 100) : 0)).join("|");
+  const moved = needSig(jobs) !== needSig(dlLast);
+  dlLast = jobs;
+  if (moved && loMeta?.needs && Object.keys(loMeta.needs).length) loRender(); // the loadout card's "downloading N%"
   $("dlSection").style.display = jobs.length ? "" : "none";
   const active = jobs.filter((j) => j.status === "downloading").length;
   $("tabInstall").textContent = active ? `${active} ↓` : "";
